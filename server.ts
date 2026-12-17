@@ -160,7 +160,20 @@ app.get('/api/server-info', (_req, res) => {
 });
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ noServer: true });
+
+server.on('upgrade', (req, socket, head) => {
+  try {
+    const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    if (pathname === '/ws') {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    }
+  } catch {
+    socket.destroy();
+  }
+});
 
 interface ClientSocket extends WebSocket {
   companyId?: string;
@@ -3099,8 +3112,13 @@ setInterval(() => {
 // ==========================================
 async function start() {
   if (process.env.NODE_ENV !== 'production') {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server },
+        hmr: hmrDisabled ? false : true,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
