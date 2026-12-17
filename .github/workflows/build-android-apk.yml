@@ -1,0 +1,136 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'URL del servidor CISTek ERP (opcional, ej. https://tu-erp.com)'
+        required: false
+        default: ''
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build Web Bundle
+        run: npm run build
+
+      - name: Setup Capacitor Android
+        env:
+          CAPACITOR_SERVER_URL: ${{ github.event.inputs.server_url }}
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android @capacitor/local-notifications
+          npx cap add android
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+
+            // 1. AndroidManifest permissions & cleartext traffic for LAN sync
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(manifestPath, "utf8");
+            const perms = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.VIBRATE",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.WAKE_LOCK",
+              "android.permission.USE_FULL_SCREEN_INTENT",
+              "android.permission.SCHEDULE_EXACT_ALARM",
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.RECEIVE_BOOT_COMPLETED",
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS"
+            ];
+            const additions = perms
+              .filter(p => !xml.includes(p))
+              .map(p => `    <uses-permission android:name=\"${p}\" />`)
+              .join("\n");
+            if (additions) {
+              xml = xml.replace("<application", additions + "\n    <application");
+            }
+            if (!xml.includes("android:usesCleartextTraffic")) {
+              xml = xml.replace("<application", "<application\n        android:usesCleartextTraffic=\"true\"");
+            }
+            fs.writeFileSync(manifestPath, xml);
+
+            // 2. Patch MainActivity so lock-screen notifications wake/show properly
+            function walk(dir) {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(full);
+                else if (entry.name === "MainActivity.java") {
+                  let java = fs.readFileSync(full, "utf8");
+                  if (!java.includes("setShowWhenLocked")) {
+                    java = java.replace(
+                      "import com.getcapacitor.BridgeActivity;",
+                      "import android.os.Build;\nimport android.os.Bundle;\nimport com.getcapacitor.BridgeActivity;"
+                    );
+                    java = java.replace(
+                      "public class MainActivity extends BridgeActivity {}",
+                      "public class MainActivity extends BridgeActivity {\n  @Override\n  public void onCreate(Bundle savedInstanceState) {\n    super.onCreate(savedInstanceState);\n    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {\n      setShowWhenLocked(true);\n      setTurnScreenOn(true);\n    }\n  }\n}"
+                    );
+                    fs.writeFileSync(full, java);
+                  }
+                }
+              }
+            }
+            walk("android/app/src/main/java");
+
+            // 3. Copy square CISTek logo as launcher & notification smallIcon
+            const resDir = "android/app/src/main/res";
+            const drawableDir = path.join(resDir, "drawable");
+            fs.mkdirSync(drawableDir, { recursive: true });
+            if (fs.existsSync("public/pwa-192x192.png")) {
+              fs.copyFileSync("public/pwa-192x192.png", path.join(drawableDir, "ic_stat_icon_config_sample.png"));
+            }
+            const iconSrc = fs.existsSync("public/pwa-512x512.png") ? "public/pwa-512x512.png" : "public/cistek-logo.png";
+            if (fs.existsSync(iconSrc)) {
+              for (const entry of fs.readdirSync(resDir, { withFileTypes: true })) {
+                if (entry.isDirectory() && entry.name.startsWith("mipmap-")) {
+                  const targetDir = path.join(resDir, entry.name);
+                  for (const name of ["ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png"]) {
+                    const dest = path.join(targetDir, name);
+                    if (fs.existsSync(dest)) fs.copyFileSync(iconSrc, dest);
+                  }
+                }
+              }
+            }
+          '
+          npx cap sync android
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CISTek-ERP-Android-APK
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

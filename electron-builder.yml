@@ -1,0 +1,34 @@
+appId: com.cistek.erp
+productName: CISTek ERP
+copyright: Copyright © 2026 CISTek
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-server/**/*
+  - electron/**/*
+  - public/pwa-512x512.png
+  - public/cistek-logo.png
+  - public/icon.svg
+  - package.json
+extraResources:
+  - from: dist-server
+    to: dist-server
+  - from: dist
+    to: dist
+  - from: public
+    to: public
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: public/pwa-512x512.png
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
