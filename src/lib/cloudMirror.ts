@@ -5,7 +5,7 @@ import {
   setDoc,
   updateDoc,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, handleFirestoreError, hasConfiguredFirestore, OperationType } from './firebase';
 import type { ProductItem, PublicCompany, UserRole } from '../types/erp';
 
 function isCreatorCloudEmail(email?: string | null): boolean {
@@ -22,6 +22,7 @@ export async function syncCompanyToCloud(
   company: PublicCompany,
   opts?: { plan?: string; rfc?: string; almacenaje?: number; username?: string; role?: UserRole }
 ): Promise<void> {
+  if (!hasConfiguredFirestore) return;
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return;
 
@@ -73,6 +74,7 @@ export async function syncCompanyToCloud(
 }
 
 export async function syncSubscriptionToCloud(company: PublicCompany): Promise<void> {
+  if (!hasConfiguredFirestore) return;
   const user = auth.currentUser;
   if (!user || !user.emailVerified || !isCreatorCloudEmail(user.email)) return;
 
@@ -125,6 +127,7 @@ export interface CloudTxInput {
 }
 
 export async function syncTransactionToCloud(tx: CloudTxInput): Promise<void> {
+  if (!hasConfiguredFirestore) return;
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return;
 
@@ -186,6 +189,7 @@ export async function syncCatalogProductToCloud(
   companyIdRaw: string,
   product: ProductItem
 ): Promise<void> {
+  if (!hasConfiguredFirestore) return;
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return;
 

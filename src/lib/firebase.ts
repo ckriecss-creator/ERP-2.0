@@ -11,8 +11,11 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
+const firebaseCfg = firebaseConfig as typeof firebaseConfig & { firestoreDatabaseId?: string };
+
 export const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
+export const hasConfiguredFirestore = Boolean(firebaseCfg.firestoreDatabaseId);
 
 let firestoreInstance: Firestore;
 try {
@@ -23,10 +26,12 @@ try {
         tabManager: persistentMultipleTabManager(),
       }),
     },
-    firebaseConfig.firestoreDatabaseId
+    firebaseCfg.firestoreDatabaseId
   );
 } catch {
-  firestoreInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  firestoreInstance = firebaseCfg.firestoreDatabaseId
+    ? getFirestore(app, firebaseCfg.firestoreDatabaseId)
+    : getFirestore(app);
 }
 
 export const db = firestoreInstance;
@@ -84,6 +89,7 @@ export function handleFirestoreError(
 }
 
 async function testConnection(): Promise<void> {
+  if (!hasConfiguredFirestore) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
