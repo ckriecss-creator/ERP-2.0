@@ -1,6 +1,6 @@
 export type UserRole = 'creador' | 'admin' | 'usuario/ventas' | 'user';
 
-export type RentActivityMode = 'tienda' | 'restaurante' | 'ambas';
+export type RentActivityMode = 'tienda' | 'restaurante' | 'gimnasio' | 'ambas' | 'personalizada';
 
 export interface ActivityBilling {
   activa: boolean;
@@ -9,16 +9,27 @@ export interface ActivityBilling {
   vencimiento?: string;
 }
 
+export interface FiscalData {
+  rfc?: string;
+  razonSocial?: string;
+  regimenFiscal?: string;
+  codigoPostal?: string;
+  direccionFiscal?: string;
+  usoCfdi?: string;
+}
+
 export interface CompanyRentConfig {
   modo: RentActivityMode;
   tienda: ActivityBilling;
   restaurante: ActivityBilling;
+  gimnasio?: ActivityBilling;
 }
 
 export interface ModulePermissions {
   archivos: boolean;
   punto_venta: boolean;
   restaurante: boolean;
+  gimnasio?: boolean;
   contabilidad: boolean;
   configuracion: boolean;
   ventas?: boolean;
@@ -26,6 +37,8 @@ export interface ModulePermissions {
   restaurante_meseros?: boolean;
   restaurante_cocina?: boolean;
   restaurante_caja?: boolean;
+  gimnasio_coach?: boolean;
+  gimnasio_cliente?: boolean;
 }
 
 export interface CustomSoundEntry {
@@ -74,6 +87,7 @@ export interface PublicCompany {
   nombre: string;
   correo: string;
   rfc?: string;
+  fiscal?: FiscalData;
   almacenaje?: number;
   vencimiento: string;
   status?: 'activo' | 'inactivo';
@@ -95,6 +109,7 @@ export interface SystemConfig {
   default_calendar_sound?: string;
   default_chat_sound?: string;
   default_notif_duration?: number;
+  gym_apk_url?: string;
 }
 
 export interface AlertItem {
@@ -364,11 +379,99 @@ export interface BreakStatus {
   hora_salida: string;
 }
 
+export interface GymPromotion {
+  id: string;
+  nombre: string;
+  tipo: 'team' | 'multi_pago' | 'descuento_plazo' | 'general';
+  personasIncluidas: number;
+  mesesIncluidos: number;
+  aniosIncluidos: number;
+  descuentoPorcentaje: number;
+  precioPromocional: number;
+  numeroPagosPermitidos: number;
+  descripcion: string;
+  activa: boolean;
+}
+
+export interface GymExerciseItem {
+  nombre: string;
+  grupoMuscular: string;
+  series: string;
+  repeticiones: string;
+  descanso: string;
+  notas?: string;
+}
+
+export interface GymRoutineVisualSpec {
+  poseKey: 'bench_press' | 'squat' | 'deadlift' | 'pullup' | 'plank' | 'cardio' | 'dumbbell' | 'stretch';
+  muscleFocus: string;
+  accentHex: string;
+  coachTips: string[];
+  visualSummary: string;
+}
+
+export interface GymRoutine {
+  id: string;
+  titulo: string;
+  categoria: string;
+  nivel: 'Principiante' | 'Intermedio' | 'Avanzado';
+  descripcion: string;
+  ejercicios: GymExerciseItem[];
+  imagenes: string[];
+  visualSpec?: GymRoutineVisualSpec;
+  creadoPor: string;
+  fechaCreacion: string;
+}
+
+export interface GymPaymentEntry {
+  id: string;
+  fecha: string;
+  monto: number;
+  metodoPago: string;
+  concepto: string;
+  cobradoPor: string;
+}
+
+export interface GymMembership {
+  id: string;
+  nombre: string;
+  usuarioVinculado?: string;
+  telefono?: string;
+  correo?: string;
+  coachAsignado?: string;
+  planTipo: 'Mensual' | 'Anual' | 'Personalizado';
+  mesesPagados: number;
+  aniosPagados: number;
+  fechaInicio: string;
+  fechaVencimiento: string;
+  promocionId?: string;
+  promocionNombre?: string;
+  personasTeam: string[];
+  montoTotal: number;
+  montoPagado: number;
+  pagos: GymPaymentEntry[];
+  rutinaIds: string[];
+  notas?: string;
+}
+
+export interface GymVisitRecord {
+  id: string;
+  memberId: string;
+  memberName: string;
+  usuarioVinculado?: string;
+  fecha: string;
+  hora: string;
+  rutinaId?: string;
+  rutinaTitulo?: string;
+  notas?: string;
+  registradoPor: string;
+}
+
 export interface BootstrapData {
   company: PublicCompany;
   me: PublicUser;
   sys: SystemConfig;
-  usuarios: Array<{ nombre: string; correo: string; role: UserRole }>;
+  usuarios: Array<{ nombre: string; correo: string; role: UserRole; modulos?: ModulePermissions }>;
   onlineUsers: string[];
   breaks: Record<string, BreakStatus>;
   alertas: AlertItem[];
@@ -392,6 +495,10 @@ export interface BootstrapData {
   pedidosRestaurante: RestaurantOrder[];
   menuDia: DayMenu;
   helpdesk: HelpdeskTicket[];
+  gymMembers?: GymMembership[];
+  gymPromos?: GymPromotion[];
+  gymRoutines?: GymRoutine[];
+  gymVisits?: GymVisitRecord[];
 }
 
 export type ModuleKey =
@@ -400,6 +507,7 @@ export type ModuleKey =
   | 'archivos'
   | 'punto_venta'
   | 'restaurante'
+  | 'gimnasio'
   | 'calendario'
   | 'contabilidad'
   | 'admin';

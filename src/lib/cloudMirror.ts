@@ -8,6 +8,11 @@ import {
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import type { ProductItem, PublicCompany, UserRole } from '../types/erp';
 
+function isCreatorCloudEmail(email?: string | null): boolean {
+  const clean = (email || '').trim().toLowerCase();
+  return clean === 'ckriecss@gmail.com' || clean === 'ckriecs@gmail.com';
+}
+
 function safeDocId(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
   return cleaned || `id_${Date.now()}`;
@@ -69,7 +74,7 @@ export async function syncCompanyToCloud(
 
 export async function syncSubscriptionToCloud(company: PublicCompany): Promise<void> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified || user.email?.toLowerCase() !== 'ckriecss@gmail.com') return;
+  if (!user || !user.emailVerified || !isCreatorCloudEmail(user.email)) return;
 
   const companyId = safeDocId(company.id);
   const path = `companies/${companyId}`;
@@ -143,7 +148,7 @@ export async function syncTransactionToCloud(tx: CloudTxInput): Promise<void> {
 
   // Try company subcollection if owner/member, otherwise mirror safely under authenticated user scope
   const compRef = doc(db, 'companies', companyId);
-  let writeToCompany = user.email?.toLowerCase() === 'ckriecss@gmail.com';
+  let writeToCompany = isCreatorCloudEmail(user.email);
   if (!writeToCompany) {
     try {
       const compSnap = await getDoc(compRef);
@@ -190,7 +195,7 @@ export async function syncCatalogProductToCloud(
   try {
     const compSnap = await getDoc(doc(db, 'companies', companyId));
     const canWrite =
-      user.email?.toLowerCase() === 'ckriecss@gmail.com' ||
+      isCreatorCloudEmail(user.email) ||
       (compSnap.exists() && compSnap.data()?.ownerUid === user.uid);
     if (!canWrite) return;
 

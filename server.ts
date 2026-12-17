@@ -6,6 +6,7 @@ import os from 'os';
 import path from 'path';
 import express from 'express';
 import multer from 'multer';
+import { GoogleGenAI } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -48,6 +49,7 @@ import {
   isMasterBootstrapped,
   ensureMasterCompanyRecord,
   sanitizeUserPublic,
+  isCreatorEmail,
 } from './server/auth.ts';
 import type { AuthedRequest } from './server/auth.ts';
 import type {
@@ -62,10 +64,17 @@ import type {
   CompanyRecord,
   CustomAlertButton,
   DayMenu,
+  FiscalData,
+  GymMembership,
+  GymPromotion,
+  GymRoutine,
+  GymRoutineVisualSpec,
+  GymVisitRecord,
   HelpdeskTicket,
   ProductItem,
   PurchaseRecord,
   QuoteRecord,
+  RentActivityMode,
   RestaurantOrder,
   RestaurantTable,
   SaleRecord,
@@ -75,6 +84,184 @@ import type {
   UserRecord,
   UserRole,
 } from './server/types.ts';
+
+function getServerGemini(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function getFirebaseWebApiKey(): string {
+  try {
+    const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { apiKey?: string };
+      return (cfg.apiKey || '').trim();
+    }
+  } catch {
+    // Ignore read error
+  }
+  return '';
+}
+
+async function verifyGoogleTokenOnServer(
+  token: string
+): Promise<{ email: string; name: string } | null> {
+  const clean = token.trim();
+  if (!clean) return null;
+
+  try {
+    const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${clean}` },
+    });
+    if (userInfoRes.ok) {
+      const profile = (await userInfoRes.json()) as {
+        email?: string;
+        email_verified?: boolean;
+        name?: string;
+      };
+      const email = (profile.email || '').trim().toLowerCase();
+      if (email && profile.email_verified !== false) {
+        return { email, name: (profile.name || '').trim() };
+      }
+    }
+  } catch {
+    // Fallback to Firebase ID token verification
+  }
+
+  const fbApiKey = getFirebaseWebApiKey();
+  if (fbApiKey && clean.includes('.')) {
+    try {
+      const lookupRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(fbApiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken: clean }),
+        }
+      );
+      if (lookupRes.ok) {
+        const payload = (await lookupRes.json()) as {
+          users?: { email?: string; emailVerified?: boolean; displayName?: string }[];
+        };
+        const fbUser = payload.users?.[0];
+        const email = (fbUser?.email || '').trim().toLowerCase();
+        if (email && fbUser?.emailVerified !== false) {
+          return { email, name: (fbUser?.displayName || '').trim() };
+        }
+      }
+    } catch {
+      // Ignore lookup error
+    }
+  }
+
+  return null;
+}
+
+function addMonthsAndYears(startDate: string, months: number, years: number): string {
+  const base = /^\d{4}-\d{2}-\d{2}$/.test(startDate)
+    ? new Date(`${startDate}T12:00:00`)
+    : new Date();
+  if (Number.isNaN(base.getTime())) return formatDate10(new Date());
+  const d = new Date(base);
+  const totalMonths = Math.max(0, Math.round(months || 0)) + Math.max(0, Math.round(years || 0)) * 12;
+  if (totalMonths > 0) {
+    d.setMonth(d.getMonth() + totalMonths);
+  }
+  return formatDate10(d);
+}
+
+function buildRentaAndModules(
+  rawActividad: string | undefined,
+  rawActividades: string[] | undefined,
+  trialEndStr: string
+): {
+  renta: NonNullable<CompanyRecord['renta']>;
+  modulos: CompanyRecord['modulos'];
+  planLabel: string;
+} {
+  const acts = new Set<string>(
+    Array.isArray(rawActividades) ? rawActividades.map((a) => String(a).toLowerCase()) : []
+  );
+  if (acts.size === 0) {
+    if (rawActividad === 'ambas') {
+      acts.add('tienda');
+      acts.add('restaurante');
+    } else if (rawActividad === 'restaurante') {
+      acts.add('restaurante');
+    } else if (rawActividad === 'gimnasio') {
+      acts.add('gimnasio');
+    } else {
+      acts.add('tienda');
+    }
+  }
+
+  const tiendaActiva = acts.has('tienda');
+  const restActiva = acts.has('restaurante');
+  const gymActiva = acts.has('gimnasio');
+  if (!tiendaActiva && !restActiva && !gymActiva) {
+    acts.add('tienda');
+  }
+
+  const finalTienda = acts.has('tienda');
+  const finalRest = acts.has('restaurante');
+  const finalGym = acts.has('gimnasio');
+
+  let modo: RentActivityMode = 'tienda';
+  if (finalTienda && finalRest && !finalGym) modo = 'ambas';
+  else if (!finalTienda && finalRest && !finalGym) modo = 'restaurante';
+  else if (!finalTienda && !finalRest && finalGym) modo = 'gimnasio';
+  else if (finalTienda && !finalRest && !finalGym) modo = 'tienda';
+  else modo = 'personalizada';
+
+  const parts: string[] = [];
+  if (finalTienda) parts.push('Tienda POS');
+  if (finalRest) parts.push('Restaurante');
+  if (finalGym) parts.push('Gimnasio');
+
+  return {
+    planLabel: `Prueba 30 Días (${parts.join(' + ')})`,
+    renta: {
+      modo,
+      tienda: {
+        activa: finalTienda,
+        monto: finalTienda ? 499 : 0,
+        pagado: finalTienda,
+        vencimiento: trialEndStr,
+      },
+      restaurante: {
+        activa: finalRest,
+        monto: finalRest ? 499 : 0,
+        pagado: finalRest,
+        vencimiento: trialEndStr,
+      },
+      gimnasio: {
+        activa: finalGym,
+        monto: finalGym ? 499 : 0,
+        pagado: finalGym,
+        vencimiento: trialEndStr,
+      },
+    },
+    modulos: {
+      archivos: true,
+      punto_venta: finalTienda,
+      restaurante: finalRest,
+      gimnasio: finalGym,
+      contabilidad: true,
+      configuracion: true,
+      ventas: finalTienda,
+      inventario_compras: finalTienda,
+      restaurante_meseros: finalRest,
+      restaurante_cocina: finalRest,
+      restaurante_caja: finalRest,
+      gimnasio_coach: finalGym,
+      gimnasio_cliente: false,
+    },
+  };
+}
 
 bootstrapDataDirs();
 ensureMasterCompanyRecord();
@@ -113,9 +300,8 @@ if (process.env.MASTER_ADMIN_PASSWORD?.trim()) {
     existingCreator.passwordHash = hashed;
     saveUser('master', existingCreator);
   }
-} else if (existingCreator && (existingCreator.nombre === 'Admin General' || existingCreator.correo === 'ckriecs@gmail.com')) {
+} else if (existingCreator && existingCreator.nombre === 'Admin General') {
   existingCreator.nombre = 'Ckriecs';
-  existingCreator.correo = defaultCreatorEmail;
   saveUser('master', existingCreator);
   ensureMasterCompanyRecord(defaultCreatorEmail);
 }
@@ -291,6 +477,7 @@ const ALLOWED_UPLOAD_EXT = new Set([
   '.ogg',
   '.mp3',
   '.wav',
+  '.apk',
 ]);
 
 const upload = multer({
@@ -581,6 +768,76 @@ app.get('/api/auth/company-context/:companyId', (req, res) => {
   });
 });
 
+app.post('/api/auth/verify-google-email', async (req, res) => {
+  const authHeader = req.headers.authorization;
+  const googleToken =
+    authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!googleToken) {
+    res.status(401).json({ error: 'Token de Google requerido para vincular Gmail' });
+    return;
+  }
+  try {
+    const profile = await verifyGoogleTokenOnServer(googleToken);
+    if (!profile) {
+      res.status(401).json({ error: 'Sesión de Google inválida o sin correo verificado' });
+      return;
+    }
+    const googleEmail = profile.email;
+    const linkToken = signToken(
+      {
+        type: 'google_setup',
+        companyId: 'pending',
+        email: googleEmail,
+        username: profile.name.slice(0, 80),
+      },
+      900
+    );
+    res.json({
+      googleEmail,
+      googleName: profile.name,
+      linkToken,
+    });
+  } catch {
+    res.status(500).json({ error: 'Error al verificar correo Gmail con Google' });
+  }
+});
+
+app.post('/api/auth/link-my-google', requireUserAuth, async (req: AuthedRequest, res) => {
+  const companyId = req.auth!.companyId;
+  const userId = req.auth!.userId;
+  const username = req.auth!.username!;
+  const { googleAccessToken } = (req.body || {}) as { googleAccessToken?: string };
+  if (!googleAccessToken?.trim()) {
+    res.status(400).json({ error: 'Token de acceso de Google requerido' });
+    return;
+  }
+  try {
+    const profile = await verifyGoogleTokenOnServer(googleAccessToken);
+    if (!profile) {
+      res.status(401).json({ error: 'Token de Google inválido, expirado o sin correo verificado' });
+      return;
+    }
+    const googleEmail = profile.email;
+    const users = loadCompanyUsers(companyId);
+    const me =
+      (userId ? users.find((u) => u.id === userId) : undefined) ||
+      users.find((u) => u.nombre === username);
+    if (!me) {
+      res.status(404).json({ error: 'Usuario no encontrado' });
+      return;
+    }
+    if (users.some((u) => u.id !== me.id && u.correo?.trim().toLowerCase() === googleEmail)) {
+      res.status(409).json({ error: 'Ese correo Gmail ya está vinculado a otro usuario de esta empresa.' });
+      return;
+    }
+    me.correo = googleEmail;
+    saveUser(companyId, me);
+    res.json({ ok: true, user: sanitizeUserPublic(me) });
+  } catch {
+    res.status(500).json({ error: 'No se pudo vincular el correo Gmail' });
+  }
+});
+
 app.post('/api/auth/company-register', (req, res) => {
   const {
     reg_nombre,
@@ -593,76 +850,98 @@ app.post('/api/auth/company-register', (req, res) => {
     reg_admin_email,
     reg_admin_dir,
     reg_actividad,
-  } = req.body as Record<string, string>;
+    reg_actividades,
+    linkToken,
+    fiscal,
+  } = req.body as {
+    reg_nombre?: string;
+    reg_correo?: string;
+    reg_password?: string;
+    reg_admin?: string;
+    reg_admin_pass?: string;
+    reg_admin_fullname?: string;
+    reg_admin_tel?: string;
+    reg_admin_email?: string;
+    reg_admin_dir?: string;
+    reg_actividad?: string;
+    reg_actividades?: string[];
+    linkToken?: string;
+    fiscal?: FiscalData;
+  };
+
+  let verifiedGmail = '';
+  if (linkToken) {
+    const linkPayload = verifyToken(linkToken);
+    if (linkPayload?.type === 'google_setup' && linkPayload.email) {
+      verifiedGmail = linkPayload.email.trim().toLowerCase();
+    }
+  }
 
   const nombre = (reg_nombre || '').trim();
-  const correo = (reg_correo || '').trim().toLowerCase();
-  const password = (reg_password || '').trim();
+  const linkedOrAssignedGmail = (verifiedGmail || reg_admin_email || '').trim().toLowerCase();
+  const correo = (reg_correo || linkedOrAssignedGmail).trim().toLowerCase();
   const adminName = (reg_admin || '').trim();
   const adminPass = (reg_admin_pass || '').trim();
-  const actividad: 'tienda' | 'restaurante' | 'ambas' =
-    reg_actividad === 'restaurante' || reg_actividad === 'ambas' ? reg_actividad : 'tienda';
+  const password = (reg_password || adminPass).trim();
 
   if (!nombre || !correo || !password || !adminName || !adminPass) {
     res.status(400).json({ error: 'Faltan campos obligatorios de empresa o administrador' });
     return;
   }
-
-  const companies = loadCompanies();
-  if (companies.some((c) => c.correo.toLowerCase() === correo)) {
-    res.status(409).json({ error: 'El correo corporativo ya está registrado' });
+  if (adminPass.length < 6 || password.length < 4) {
+    res.status(400).json({ error: 'La contraseña de usuario debe tener al menos 6 caracteres' });
     return;
   }
+
+  const companies = loadCompanies();
+  if (
+    companies.some(
+      (c) =>
+        c.correo.toLowerCase() === correo ||
+        (linkedOrAssignedGmail && c.correo.toLowerCase() === linkedOrAssignedGmail)
+    )
+  ) {
+    res.status(409).json({ error: 'El correo corporativo o Gmail ya está registrado' });
+    return;
+  }
+
+  const cleanFiscal: FiscalData | undefined =
+    fiscal &&
+    (fiscal.rfc?.trim() ||
+      fiscal.razonSocial?.trim() ||
+      fiscal.regimenFiscal?.trim() ||
+      fiscal.codigoPostal?.trim() ||
+      fiscal.direccionFiscal?.trim() ||
+      fiscal.usoCfdi?.trim())
+      ? {
+          rfc: (fiscal.rfc || '').trim().toUpperCase(),
+          razonSocial: (fiscal.razonSocial || '').trim(),
+          regimenFiscal: (fiscal.regimenFiscal || '').trim(),
+          codigoPostal: (fiscal.codigoPostal || '').trim(),
+          direccionFiscal: (fiscal.direccionFiscal || '').trim(),
+          usoCfdi: (fiscal.usoCfdi || '').trim(),
+        }
+      : undefined;
 
   const newId = `emp_${Date.now()}`;
   const trialEnd = new Date();
   trialEnd.setDate(trialEnd.getDate() + 30);
   const trialEndStr = formatDate10(trialEnd);
-  const tiendaActiva = actividad === 'tienda' || actividad === 'ambas';
-  const restActiva = actividad === 'restaurante' || actividad === 'ambas';
+  const { renta, modulos, planLabel } = buildRentaAndModules(reg_actividad, reg_actividades, trialEndStr);
 
   const newCompany: CompanyRecord = {
     id: newId,
     nombre,
-    rfc: 'Pendiente',
+    rfc: cleanFiscal?.rfc || 'Pendiente',
+    fiscal: cleanFiscal,
     correo,
     passwordHash: hashPassword(password),
     almacenaje: 0,
     vencimiento: trialEndStr,
     status: 'activo',
-    plan:
-      actividad === 'ambas'
-        ? 'Prueba 30 Días (Tienda + Restaurante)'
-        : actividad === 'restaurante'
-        ? 'Prueba 30 Días (Solo Restaurante)'
-        : 'Prueba 30 Días (Solo Tienda POS)',
-    renta: {
-      modo: actividad,
-      tienda: {
-        activa: tiendaActiva,
-        monto: tiendaActiva ? 499 : 0,
-        pagado: tiendaActiva,
-        vencimiento: trialEndStr,
-      },
-      restaurante: {
-        activa: restActiva,
-        monto: restActiva ? 499 : 0,
-        pagado: restActiva,
-        vencimiento: trialEndStr,
-      },
-    },
-    modulos: {
-      archivos: true,
-      punto_venta: tiendaActiva,
-      restaurante: restActiva,
-      contabilidad: true,
-      configuracion: true,
-      ventas: tiendaActiva,
-      inventario_compras: tiendaActiva,
-      restaurante_meseros: restActiva,
-      restaurante_cocina: restActiva,
-      restaurante_caja: restActiva,
-    },
+    plan: planLabel,
+    renta,
+    modulos,
   };
   companies.push(newCompany);
   saveCompanies(companies);
@@ -673,28 +952,44 @@ app.post('/api/auth/company-register', (req, res) => {
     id: sanitizeIdentifier(adminName) || `usr_${Date.now()}`,
     nombre: adminName,
     nombreCompleto: (reg_admin_fullname || adminName).trim(),
-    correo: (reg_admin_email || correo).trim().toLowerCase(),
+    correo: linkedOrAssignedGmail || correo,
     passwordHash: hashPassword(adminPass),
     role: 'admin',
     telefono: (reg_admin_tel || '').trim(),
     direccion: (reg_admin_dir || '').trim(),
     status: 'activo',
-    modulos: {
-      archivos: true,
-      punto_venta: true,
-      restaurante: true,
-      contabilidad: true,
-      configuracion: true,
-      ventas: true,
-      inventario_compras: true,
-    },
+    modulos: { ...modulos },
     notas: [],
     prefs: { tema: 'dark', layout: 'layout-left', chat_size: 13, formato_hora: '12' },
   };
   saveUser(newId, adminUser);
 
+  const userToken = signToken({
+    type: 'user',
+    companyId: newId,
+    userId: adminUser.id,
+    username: adminUser.nombre,
+    email: adminUser.correo,
+    role: adminUser.role,
+  });
+
   res.json({
     success: true,
+    token: userToken,
+    company: {
+      id: newCompany.id,
+      nombre: newCompany.nombre,
+      correo: newCompany.correo,
+      rfc: newCompany.rfc,
+      fiscal: newCompany.fiscal,
+      vencimiento: newCompany.vencimiento,
+      status: newCompany.status,
+      plan: newCompany.plan,
+      renta: newCompany.renta,
+      modulos: newCompany.modulos,
+      sys: {},
+    },
+    user: sanitizeUserPublic(adminUser),
     message: 'Empresa y administrador creados exitosamente (30 días de prueba gratis).',
   });
 });
@@ -839,6 +1134,119 @@ app.post('/api/auth/user-login', (req, res) => {
   });
 });
 
+app.post('/api/auth/direct-email-login', (req, res) => {
+  const { correo, password } = (req.body || {}) as { correo?: string; password?: string };
+  const cleanEmail = (correo || '').trim().toLowerCase();
+  const cleanPass = (password || '').trim();
+  if (!cleanEmail || !cleanPass) {
+    res.status(400).json({ error: 'Ingresa tu correo y contraseña.' });
+    return;
+  }
+
+  const companies = loadCompanies();
+  const today = formatDate10(new Date());
+
+  // 1. Search matching user across all companies (including master)
+  for (const comp of companies) {
+    const users = loadCompanyUsers(comp.id);
+    const matchedUser = users.find(
+      (u) =>
+        u.status !== 'baja' &&
+        u.correo?.trim().toLowerCase() === cleanEmail &&
+        verifyPassword(cleanPass, u.passwordHash)
+    );
+    if (matchedUser) {
+      if (comp.status === 'inactivo') {
+        res.status(403).json({ error: 'Tu empresa está suspendida o inactiva.' });
+        return;
+      }
+      if (comp.id !== 'master' && comp.vencimiento && comp.vencimiento < today) {
+        res.status(403).json({
+          error: 'Prueba terminada o Licencia Expirada',
+          expired: true,
+          correo: comp.correo,
+        });
+        return;
+      }
+      const userToken = signToken({
+        type: 'user',
+        companyId: comp.id,
+        userId: matchedUser.id,
+        username: matchedUser.nombre,
+        email: matchedUser.correo,
+        role: matchedUser.role,
+      });
+      const sysCfg = loadJson<SystemConfig>(getCompanyFile(comp.id, 'config/sistema.json'), {});
+      res.json({
+        mode: 'user',
+        token: userToken,
+        company: {
+          id: comp.id,
+          nombre: comp.nombre,
+          correo: comp.correo,
+          rfc: comp.rfc,
+          fiscal: comp.fiscal,
+          vencimiento: comp.vencimiento,
+          status: comp.status,
+          plan: comp.plan || 'Corporativo',
+          renta: comp.renta,
+          modulos: comp.modulos,
+          sys: sysCfg,
+        },
+        user: sanitizeUserPublic(matchedUser),
+      });
+      return;
+    }
+  }
+
+  // 2. Fallback: match corporate company email & company password
+  const compMatch = companies.find(
+    (c) => c.correo.trim().toLowerCase() === cleanEmail && verifyPassword(cleanPass, c.passwordHash)
+  );
+  if (compMatch) {
+    if (compMatch.status === 'inactivo') {
+      res.status(403).json({ error: 'Tu empresa está suspendida o pendiente de aprobación.' });
+      return;
+    }
+    if (compMatch.id !== 'master' && compMatch.vencimiento && compMatch.vencimiento < today) {
+      res.status(403).json({
+        error: 'Prueba terminada o Licencia Expirada',
+        expired: true,
+        correo: compMatch.correo,
+      });
+      return;
+    }
+    const companyToken = signToken({
+      type: 'company',
+      companyId: compMatch.id,
+      email: compMatch.correo,
+    });
+    const sysCfg = loadJson<SystemConfig>(getCompanyFile(compMatch.id, 'config/sistema.json'), {});
+    const users = loadCompanyUsers(compMatch.id);
+    res.json({
+      mode: 'company',
+      companyToken,
+      needsFirstAdmin: users.length === 0,
+      company: {
+        id: compMatch.id,
+        nombre: compMatch.nombre,
+        correo: compMatch.correo,
+        rfc: compMatch.rfc,
+        fiscal: compMatch.fiscal,
+        vencimiento: compMatch.vencimiento,
+        status: compMatch.status,
+        plan: compMatch.plan || 'Corporativo',
+        renta: compMatch.renta,
+        modulos: compMatch.modulos,
+        sys: sysCfg,
+      },
+    });
+    return;
+  }
+
+  res.status(401).json({ error: 'Correo o contraseña incorrectos.' });
+});
+
 app.post('/api/auth/google-login', async (req, res) => {
   const authHeader = req.headers.authorization;
   const googleToken =
@@ -849,41 +1257,35 @@ app.post('/api/auth/google-login', async (req, res) => {
   }
 
   try {
-    const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-      headers: { Authorization: `Bearer ${googleToken}` },
-    });
-    if (!userInfoRes.ok) {
-      res.status(401).json({ error: 'Sesión de Google inválida o expirada' });
+    const profile = await verifyGoogleTokenOnServer(googleToken);
+    if (!profile) {
+      res.status(401).json({ error: 'Sesión de Google inválida, expirada o sin correo verificado' });
       return;
     }
-
-    const profile = (await userInfoRes.json()) as {
-      email?: string;
-      email_verified?: boolean;
-      name?: string;
-    };
-    const googleEmail = (profile.email || '').trim().toLowerCase();
-    if (!googleEmail || profile.email_verified === false) {
-      res.status(401).json({ error: 'La cuenta de Google no tiene un correo verificado' });
-      return;
-    }
+    const googleEmail = profile.email;
 
     const { companyId: preferredCompanyId, companyName } = (req.body || {}) as {
       companyId?: string;
       companyName?: string;
     };
 
-    // 1. Automatic Master Creator sign-in for ckriecss@gmail.com
-    if (googleEmail === defaultCreatorEmail) {
+    // 1. Automatic Master Creator sign-in for ckriecss@gmail.com and ckriecs@gmail.com
+    if (isCreatorEmail(googleEmail)) {
       const masterComp = ensureMasterCompanyRecord(defaultCreatorEmail);
       const masterUsers = loadCompanyUsers('master');
-      let creator = masterUsers.find((u) => u.role === 'creador' || u.id === 'creador_general');
+      let creator = masterUsers.find(
+        (u) => u.role === 'creador' && u.correo?.trim().toLowerCase() === googleEmail
+      );
+      if (!creator && googleEmail === defaultCreatorEmail) {
+        creator = masterUsers.find((u) => u.id === 'creador_general');
+      }
       if (!creator) {
+        const isPrimaryAlias = googleEmail === 'ckriecs@gmail.com';
         creator = {
-          id: 'creador_general',
-          nombre: 'Ckriecs',
+          id: isPrimaryAlias ? 'creador_ckriecs' : 'creador_general',
+          nombre: isPrimaryAlias && masterUsers.some((u) => u.nombre === 'Ckriecs') ? 'Ckriecs Principal' : 'Ckriecs',
           nombreCompleto: profile.name || 'Ckriecs · Administrador General',
-          correo: defaultCreatorEmail,
+          correo: googleEmail,
           passwordHash: hashPassword(crypto.randomBytes(24).toString('hex')),
           role: 'creador',
           status: 'activo',
@@ -1045,66 +1447,160 @@ app.post('/api/auth/google-login', async (req, res) => {
       return;
     }
 
-    // 5. Auto-provision a brand new company with a 30-day free trial for this Google account
-    const newId = `emp_${Date.now()}`;
-    const trialEnd = new Date();
-    trialEnd.setDate(trialEnd.getDate() + 30);
-    const derivedName =
-      (companyName || '').trim() ||
-      (profile.name ? `Empresa de ${profile.name}` : `Empresa ${googleEmail.split('@')[0]}`);
-
-    const newCompany: CompanyRecord = {
-      id: newId,
-      nombre: derivedName.slice(0, 120),
-      rfc: 'Pendiente',
-      correo: googleEmail,
-      passwordHash: hashPassword(crypto.randomBytes(24).toString('hex')),
-      almacenaje: 0,
-      vencimiento: formatDate10(trialEnd),
-      status: 'activo',
-      plan: 'Prueba 30 Días',
-      createdViaGoogle: true,
-      modulos: {
-        archivos: true,
-        punto_venta: true,
-        restaurante: true,
-        contabilidad: true,
-        configuracion: true,
-        ventas: true,
-        inventario_compras: true,
+    // 5. Account does not exist yet: ask the user to fill company name, main user & password to activate 30-day trial
+    const setupToken = signToken(
+      {
+        type: 'google_setup',
+        companyId: 'pending',
+        email: googleEmail,
+        username: (profile.name || '').trim().slice(0, 80),
       },
-    };
-    companies.push(newCompany);
-    saveCompanies(companies);
-    getCompanyDir(newId);
-    getCompanyUploadsDir(newId);
-
-    const companyToken = signToken({
-      type: 'company',
-      companyId: newId,
-      email: googleEmail,
-    });
+      900
+    );
 
     res.json({
-      mode: 'company',
-      isNewCompany: true,
-      companyToken,
-      needsFirstAdmin: true,
-      company: {
-        id: newCompany.id,
-        nombre: newCompany.nombre,
-        correo: newCompany.correo,
-        vencimiento: newCompany.vencimiento,
-        status: newCompany.status,
-        plan: newCompany.plan,
-        createdViaGoogle: true,
-        modulos: newCompany.modulos,
-        sys: {},
-      },
+      mode: 'needs_company_setup',
+      setupToken,
+      googleEmail,
+      googleName: (profile.name || '').trim(),
     });
   } catch (err) {
     res.status(500).json({ error: (err as Error).message || 'Error al validar cuenta de Google' });
   }
+});
+
+app.post('/api/auth/google-complete-setup', (req, res) => {
+  const setupPayload = verifyToken(extractBearerToken(req));
+  if (!setupPayload || setupPayload.type !== 'google_setup' || !setupPayload.email) {
+    res.status(401).json({ error: 'Sesión de registro con Google expirada. Vuelve a iniciar sesión con Google.' });
+    return;
+  }
+
+  const googleEmail = setupPayload.email.trim().toLowerCase();
+  const { companyName, username, password, actividad: rawActividad, actividades, fiscal } = (req.body || {}) as {
+    companyName?: string;
+    username?: string;
+    password?: string;
+    actividad?: string;
+    actividades?: string[];
+    fiscal?: FiscalData;
+  };
+
+  const cleanCompany = (companyName || '').trim().slice(0, 120);
+  const cleanUser = (username || '').trim().slice(0, 60);
+  const cleanPass = (password || '').trim();
+
+  if (cleanCompany.length < 2) {
+    res.status(400).json({ error: 'Ingresa el nombre de tu empresa (mínimo 2 caracteres).' });
+    return;
+  }
+  if (cleanUser.length < 2) {
+    res.status(400).json({ error: 'Ingresa el nombre de usuario principal (mínimo 2 caracteres).' });
+    return;
+  }
+  if (cleanPass.length < 6) {
+    res.status(400).json({ error: 'La contraseña principal debe tener al menos 6 caracteres.' });
+    return;
+  }
+  if (isCreatorEmail(googleEmail)) {
+    res.status(409).json({ error: 'Esta cuenta pertenece al Creador General.' });
+    return;
+  }
+
+  const companies = loadCompanies();
+  if (companies.some((c) => c.correo.trim().toLowerCase() === googleEmail)) {
+    res.status(409).json({ error: 'Ya existe una empresa registrada con este correo Google.' });
+    return;
+  }
+
+  const cleanFiscal: FiscalData | undefined =
+    fiscal &&
+    (fiscal.rfc?.trim() ||
+      fiscal.razonSocial?.trim() ||
+      fiscal.regimenFiscal?.trim() ||
+      fiscal.codigoPostal?.trim() ||
+      fiscal.direccionFiscal?.trim() ||
+      fiscal.usoCfdi?.trim())
+      ? {
+          rfc: (fiscal.rfc || '').trim().toUpperCase(),
+          razonSocial: (fiscal.razonSocial || '').trim(),
+          regimenFiscal: (fiscal.regimenFiscal || '').trim(),
+          codigoPostal: (fiscal.codigoPostal || '').trim(),
+          direccionFiscal: (fiscal.direccionFiscal || '').trim(),
+          usoCfdi: (fiscal.usoCfdi || '').trim(),
+        }
+      : undefined;
+
+  const newId = `emp_${Date.now()}`;
+  const trialEnd = new Date();
+  trialEnd.setDate(trialEnd.getDate() + 30);
+  const trialEndStr = formatDate10(trialEnd);
+  const { renta, modulos, planLabel } = buildRentaAndModules(rawActividad, actividades, trialEndStr);
+
+  const newCompany: CompanyRecord = {
+    id: newId,
+    nombre: cleanCompany,
+    rfc: cleanFiscal?.rfc || 'Pendiente',
+    fiscal: cleanFiscal,
+    correo: googleEmail,
+    passwordHash: hashPassword(crypto.randomBytes(24).toString('hex')),
+    almacenaje: 0,
+    vencimiento: trialEndStr,
+    status: 'activo',
+    plan: planLabel,
+    createdViaGoogle: true,
+    renta,
+    modulos,
+  };
+
+  companies.push(newCompany);
+  saveCompanies(companies);
+  getCompanyDir(newId);
+  getCompanyUploadsDir(newId);
+
+  const adminUser: UserRecord = {
+    id: sanitizeIdentifier(cleanUser) || `usr_${Date.now()}`,
+    nombre: cleanUser,
+    nombreCompleto: setupPayload.username || cleanUser,
+    correo: googleEmail,
+    passwordHash: hashPassword(cleanPass),
+    role: 'admin',
+    status: 'activo',
+    modulos: { ...modulos },
+    notas: [],
+    prefs: { tema: 'dark', layout: 'layout-left', chat_size: 13, formato_hora: '12' },
+  };
+  saveUser(newId, adminUser);
+
+  const token = signToken({
+    type: 'user',
+    companyId: newId,
+    userId: adminUser.id,
+    username: adminUser.nombre,
+    email: adminUser.correo,
+    role: adminUser.role,
+  });
+
+  res.json({
+    mode: 'user',
+    isNewCompany: true,
+    token,
+    company: {
+      id: newCompany.id,
+      nombre: newCompany.nombre,
+      correo: newCompany.correo,
+      rfc: newCompany.rfc,
+      fiscal: newCompany.fiscal,
+      vencimiento: newCompany.vencimiento,
+      status: newCompany.status,
+      plan: newCompany.plan,
+      createdViaGoogle: true,
+      renta: newCompany.renta,
+      modulos: newCompany.modulos,
+      sys: {},
+    },
+    user: sanitizeUserPublic(adminUser),
+  });
 });
 
 // ==========================================
@@ -1118,7 +1614,10 @@ app.get('/api/bootstrap', requireUserAuth, (req: AuthedRequest, res) => {
   const companies = loadCompanies();
   const comp = companies.find((c) => c.id === companyId);
   const users = loadCompanyUsers(companyId);
-  const me = users.find((u) => u.nombre === username) || findUserByIdentifier(companyId, username);
+  const me =
+    (req.auth!.userId ? users.find((u) => u.id === req.auth!.userId) : undefined) ||
+    users.find((u) => u.nombre === username) ||
+    findUserByIdentifier(companyId, username);
 
   // Sync internal employees as eligible POS clients automatically (like original on_join)
   const clientesPath = getCompanyFile(companyId, 'config/clientes.json');
@@ -1166,6 +1665,42 @@ app.get('/api/bootstrap', requireUserAuth, (req: AuthedRequest, res) => {
   const helpdesk =
     companyId === 'master' ? allHelpdesk : allHelpdesk.filter((t) => t.empresaId === companyId);
 
+  const gymEnabled = Boolean(comp?.modulos?.gimnasio || comp?.renta?.gimnasio?.activa || companyId === 'master');
+  const isGymStaff =
+    canAdmin ||
+    Boolean(me?.modulos?.gimnasio_coach) ||
+    (Boolean(me?.modulos?.gimnasio) && !me?.modulos?.gimnasio_cliente);
+
+  const allGymMembers = gymEnabled ? loadJson<GymMembership[]>(getCompanyFile(companyId, 'gym/members.json'), []) : [];
+  const allGymPromos = gymEnabled ? loadJson<GymPromotion[]>(getCompanyFile(companyId, 'gym/promos.json'), []) : [];
+  const allGymRoutines = gymEnabled ? loadJson<GymRoutine[]>(getCompanyFile(companyId, 'gym/routines.json'), []) : [];
+  const allGymVisits = gymEnabled ? loadJson<GymVisitRecord[]>(getCompanyFile(companyId, 'gym/visits.json'), []) : [];
+
+  const gymMembers = isGymStaff
+    ? allGymMembers
+    : allGymMembers.filter(
+        (m) =>
+          (m.usuarioVinculado && m.usuarioVinculado.toLowerCase() === username.toLowerCase()) ||
+          m.nombre.toLowerCase() === username.toLowerCase() ||
+          (me?.correo && m.correo && m.correo.toLowerCase() === me.correo.toLowerCase())
+      );
+
+  const myMemberIds = new Set(gymMembers.map((m) => m.id));
+  const myAssignedRoutineIds = new Set(gymMembers.flatMap((m) => m.rutinaIds || []));
+  const gymRoutines = isGymStaff
+    ? allGymRoutines
+    : myAssignedRoutineIds.size > 0
+    ? allGymRoutines.filter((r) => myAssignedRoutineIds.has(r.id))
+    : allGymRoutines;
+  const gymVisits = isGymStaff
+    ? allGymVisits
+    : allGymVisits.filter(
+        (v) =>
+          myMemberIds.has(v.memberId) ||
+          (v.usuarioVinculado && v.usuarioVinculado.toLowerCase() === username.toLowerCase()) ||
+          v.registradoPor.toLowerCase() === username.toLowerCase()
+      );
+
   res.json({
     company: comp
       ? {
@@ -1173,6 +1708,7 @@ app.get('/api/bootstrap', requireUserAuth, (req: AuthedRequest, res) => {
           nombre: comp.nombre,
           correo: comp.correo,
           rfc: comp.rfc,
+          fiscal: comp.fiscal,
           vencimiento: comp.vencimiento,
           status: comp.status,
           plan: comp.plan || 'Corporativo',
@@ -1187,6 +1723,7 @@ app.get('/api/bootstrap', requireUserAuth, (req: AuthedRequest, res) => {
       nombre: u.nombre,
       correo: u.correo,
       role: u.role,
+      modulos: u.modulos,
     })),
     onlineUsers: Array.from(onlineUsers.get(companyId) || []),
     breaks: activeBreaks.get(companyId) || {},
@@ -1231,6 +1768,10 @@ app.get('/api/bootstrap', requireUserAuth, (req: AuthedRequest, res) => {
       postre: '',
     }),
     helpdesk,
+    gymMembers,
+    gymPromos: allGymPromos,
+    gymRoutines,
+    gymVisits,
   });
 });
 
@@ -2508,6 +3049,603 @@ app.post('/api/restaurant/day-menu', requireAdmin, (req: AuthedRequest, res) => 
 });
 
 // ==========================================
+// GYM (GIMNASIO): MEMBERSHIPS, PROMOS, ROUTINES, AI VISUALS & VISITS
+// ==========================================
+function isCompanyGymEnabled(companyId: string): boolean {
+  if (companyId === 'master') return true;
+  const comp = loadCompanies().find((c) => c.id === companyId);
+  return Boolean(comp?.modulos?.gimnasio || comp?.renta?.gimnasio?.activa);
+}
+
+function getAuthedUserRecord(req: AuthedRequest): UserRecord | undefined {
+  const companyId = req.auth!.companyId;
+  const users = loadCompanyUsers(companyId);
+  return (
+    (req.auth!.userId ? users.find((u) => u.id === req.auth!.userId) : undefined) ||
+    users.find((u) => u.nombre === req.auth!.username)
+  );
+}
+
+function isGymStaffUser(req: AuthedRequest): boolean {
+  const role = req.auth?.role;
+  if (role === 'admin' || role === 'creador') return true;
+  const me = getAuthedUserRecord(req);
+  if (!me) return false;
+  if (me.modulos?.gimnasio_coach) return true;
+  if (me.modulos?.gimnasio && !me.modulos?.gimnasio_cliente) return true;
+  return false;
+}
+
+function buildGymStatePayload(companyId: string, req: AuthedRequest) {
+  const membersAll = loadJson<GymMembership[]>(getCompanyFile(companyId, 'gym/members.json'), []);
+  const promos = loadJson<GymPromotion[]>(getCompanyFile(companyId, 'gym/promos.json'), []);
+  const routinesAll = loadJson<GymRoutine[]>(getCompanyFile(companyId, 'gym/routines.json'), []);
+  const visitsAll = loadJson<GymVisitRecord[]>(getCompanyFile(companyId, 'gym/visits.json'), []);
+
+  if (isGymStaffUser(req)) {
+    return { members: membersAll, promos, routines: routinesAll, visits: visitsAll };
+  }
+
+  const me = getAuthedUserRecord(req);
+  const username = req.auth!.username || '';
+  const members = membersAll.filter(
+    (m) =>
+      (m.usuarioVinculado && m.usuarioVinculado.toLowerCase() === username.toLowerCase()) ||
+      m.nombre.toLowerCase() === username.toLowerCase() ||
+      (me?.correo && m.correo && m.correo.toLowerCase() === me.correo.toLowerCase())
+  );
+  const memberIds = new Set(members.map((m) => m.id));
+  const assignedIds = new Set(members.flatMap((m) => m.rutinaIds || []));
+  const routines = assignedIds.size > 0 ? routinesAll.filter((r) => assignedIds.has(r.id)) : routinesAll;
+  const visits = visitsAll.filter(
+    (v) =>
+      memberIds.has(v.memberId) ||
+      (v.usuarioVinculado && v.usuarioVinculado.toLowerCase() === username.toLowerCase()) ||
+      v.registradoPor.toLowerCase() === username.toLowerCase()
+  );
+  return { members, promos, routines, visits };
+}
+
+function broadcastGymState(companyId: string) {
+  const members = loadJson<GymMembership[]>(getCompanyFile(companyId, 'gym/members.json'), []);
+  const promos = loadJson<GymPromotion[]>(getCompanyFile(companyId, 'gym/promos.json'), []);
+  const routines = loadJson<GymRoutine[]>(getCompanyFile(companyId, 'gym/routines.json'), []);
+  const visits = loadJson<GymVisitRecord[]>(getCompanyFile(companyId, 'gym/visits.json'), []);
+  broadcastToCompany(companyId, 'actualizar_gym', { members, promos, routines, visits });
+}
+
+app.get('/api/gym/state', requireUserAuth, (req: AuthedRequest, res) => {
+  const companyId = req.auth!.companyId;
+  if (!isCompanyGymEnabled(companyId)) {
+    res.status(403).json({ error: 'El módulo de Gimnasio no está activo en esta empresa' });
+    return;
+  }
+  res.json(buildGymStatePayload(companyId, req));
+});
+
+app.post('/api/gym/members', requireUserAuth, (req: AuthedRequest, res) => {
+  const companyId = req.auth!.companyId;
+  if (!isCompanyGymEnabled(companyId) || !isGymStaffUser(req)) {
+    res.status(403).json({ error: 'Permisos de staff de Gimnasio requeridos' });
+    return;
+  }
+  const actor = req.auth!.username!;
+  const body = req.body as Partial<GymMembership> & {
+    pagoInicial?: number;
+    metodoPago?: string;
+  };
+  if (!body.nombre?.trim()) {
+    res.status(400).json({ error: 'El nombre del socio o titular es obligatorio' });
+    return;
+  }
+
+  const membersPath = getCompanyFile(companyId, 'gym/members.json');
+  const members = loadJson<GymMembership[]>(membersPath, []);
+  const promos = loadJson<GymPromotion[]>(getCompanyFile(companyId, 'gym/promos.json'), []);
+
+  const planTipo = body.planTipo || 'Mensual';
+  const mesesPagados = Math.max(0, Math.round(Number(body.mesesPagados ?? (planTipo === 'Mensual' ? 1 : 0))));
+  const aniosPagados = Math.max(0, Math.round(Number(body.aniosPagados ?? (planTipo === 'Anual' ? 1 : 0))));
+  const fechaInicio =
+    body.fechaInicio && /^\d{4}-\d{2}-\d{2}$/.test(body.fechaInicio)
+      ? body.fechaInicio
+      : formatDate10(new Date());
+  const computedVenc =
+    body.fechaVencimiento && /^\d{4}-\d{2}-\d{2}$/.test(body.fechaVencimiento) && mesesPagados === 0 && aniosPagados === 0
+      ? body.fechaVencimiento
+      : addMonthsAndYears(fechaInicio, mesesPagados, aniosPagados);
+
+  const promo = body.promocionId ? promos.find((p) => p.id === body.promocionId) : undefined;
+  const montoTotal = Math.max(0, Number(body.montoTotal || 0));
+  const initialPay = Math.max(0, Number(body.pagoInicial || 0));
+
+  const existing = body.id ? members.find((m) => m.id === body.id) : undefined;
+  if (existing) {
+    existing.nombre = body.nombre.trim();
+    existing.usuarioVinculado = (body.usuarioVinculado || '').trim();
+    existing.telefono = (body.telefono || '').trim();
+    existing.correo = (body.correo || '').trim().toLowerCase();
+    existing.coachAsignado = (body.coachAsignado || '').trim();
+    existing.planTipo = planTipo;
+    existing.mesesPagados = mesesPagados;
+    existing.aniosPagados = aniosPagados;
+    existing.fechaInicio = fechaInicio;
+    existing.fechaVencimiento = computedVenc;
+    existing.promocionId = promo?.id || body.promocionId || '';
+    existing.promocionNombre = promo?.nombre || body.promocionNombre || '';
+    existing.personasTeam = Array.isArray(body.personasTeam)
+      ? body.personasTeam.map((x) => String(x).trim()).filter(Boolean)
+      : existing.personasTeam;
+    existing.montoTotal = montoTotal;
+    existing.rutinaIds = Array.isArray(body.rutinaIds) ? body.rutinaIds : existing.rutinaIds;
+    existing.notas = body.notas ?? existing.notas ?? '';
+    saveJson(membersPath, members);
+    broadcastGymState(companyId);
+    res.json(existing);
+    return;
+  }
+
+  const pagos = [];
+  if (initialPay > 0) {
+    const nowStr = formatDateTime12h(new Date());
+    pagos.push({
+      id: `gpay_${Date.now()}`,
+      fecha: nowStr,
+      monto: initialPay,
+      metodoPago: body.metodoPago || 'Efectivo',
+      concepto: `Inscripción / Plan ${planTipo} (${body.nombre.trim()})`,
+      cobradoPor: actor,
+    });
+    const cajaPath = getCompanyFile(companyId, 'logs/caja.json');
+    const caja = loadJson<CashMovement[]>(cajaPath, []);
+    caja.push({
+      id: `${Date.now()}`,
+      fecha_hora: nowStr,
+      tipo: 'Entrada',
+      monto: initialPay,
+      concepto: `Gimnasio · ${body.nombre.trim()} (${planTipo})`,
+      metodo_pago: body.metodoPago || 'Efectivo',
+      usuario: actor,
+    });
+    saveJson(cajaPath, caja);
+    broadcastToCompany(companyId, 'actualizar_caja', caja);
+  }
+
+  const created: GymMembership = {
+    id: `gymm_${Date.now()}`,
+    nombre: body.nombre.trim(),
+    usuarioVinculado: (body.usuarioVinculado || '').trim(),
+    telefono: (body.telefono || '').trim(),
+    correo: (body.correo || '').trim().toLowerCase(),
+    coachAsignado: (body.coachAsignado || '').trim(),
+    planTipo,
+    mesesPagados,
+    aniosPagados,
+    fechaInicio,
+    fechaVencimiento: computedVenc,
+    promocionId: promo?.id || body.promocionId || '',
+    promocionNombre: promo?.nombre || body.promocionNombre || '',
+    personasTeam: Array.isArray(body.personasTeam)
+      ? body.personasTeam.map((x) => String(x).trim()).filter(Boolean)
+      : [],
+    montoTotal,
+    montoPagado: initialPay,
+    pagos,
+    rutinaIds: Array.isArray(body.rutinaIds) ? body.rutinaIds : [],
+    notas: (body.notas || '').trim(),
+  };
+
+  members.push(created);
+  saveJson(membersPath, members);
+  broadcastGymState(companyId);
+  res.json(created);
+});
+
+app.post('/api/gym/members/:id/payment', requireUserAuth, (req: AuthedRequest, res) => {
+  const companyId = req.auth!.companyId;
+  if (!isCompanyGymEnabled(companyId) || !isGymStaffUser(req)) {
+    res.status(403).json({ error: 'Permisos de staff de Gimnasio requeridos' });
+    return;
+  }
+  const actor = req.auth!.username!;
+  const { monto, metodoPago, concepto, mesesExtra, aniosExtra } = req.body as {
+    monto?: number;
+    metodoPago?: string;
+    concepto?: string;
+    mesesExtra?: number;
+    aniosExtra?: number;
+  };
+  const payAmount = Number(monto || 0);
+  if (payAmount <= 0) {
+    res.status(400).json({ error: 'El monto del abono o pago debe ser mayor a 0' });
+    return;
+  }
+
+  const membersPath = getCompanyFile(companyId, 'gym/members.json');
+  const members = loadJson<GymMembership[]>(membersPath, []);
+  const member = members.find((m) => m.id === req.params.id);
+  if (!member) {
+    res.status(404).json({ error: 'Membresía no encontrada' });
+    return;
+  }
+
+  const extraM = Math.max(0, Math.round(Number(mesesExtra || 0)));
+  const extraY = Math.max(0, Math.round(Number(aniosExtra || 0)));
+  if (extraM > 0 || extraY > 0) {
+    const todayStr = formatDate10(new Date());
+    const baseDate = member.fechaVencimiento >= todayStr ? member.fechaVencimiento : todayStr;
+    member.fechaVencimiento = addMonthsAndYears(baseDate, extraM, extraY);
+    member.mesesPagados += extraM;
+    member.aniosPagados += extraY;
+  }
+
+  const nowStr = formatDateTime12h(new Date());
+  const payEntry = {
+    id: `gpay_${Date.now()}`,
+    fecha: nowStr,
+    monto: payAmount,
+    metodoPago: metodoPago || 'Efectivo',
+    concepto: (concepto || `Abono / Renovación Gimnasio`).trim(),
+    cobradoPor: actor,
+  };
+  member.pagos = [...(member.pagos || []), payEntry];
+  member.montoPagado = Number((member.montoPagado + payAmount).toFixed(2));
+  if (member.montoPagado > member.montoTotal && (extraM > 0 || extraY > 0)) {
+    member.montoTotal = member.montoPagado;
+  }
+  saveJson(membersPath, members);
+
+  const cajaPath = getCompanyFile(companyId, 'logs/caja.json');
+  const caja = loadJson<CashMovement[]>(cajaPath, []);
+  caja.push({
+    id: `${Date.now()}`,
+    fecha_hora: nowStr,
+    tipo: 'Entrada',
+    monto: payAmount,
+    concepto: `Gimnasio (${member.nombre}): ${payEntry.concepto}`,
+    metodo_pago: payEntry.metodoPago,
+    usuario: actor,
+  });
+  saveJson(cajaPath, caja);
+  broadcastToCompany(companyId, 'actualizar_caja', caja);
+  broadcastGymState(companyId);
+  res.json(member);
+});
+
+app.delete('/api/gym/members/:id', requireUserAuth, (req: AuthedRequest, res) => {
+  const companyId = req.auth!.companyId;
+  if (!isCompanyGymEnabled(companyId) || !isGymStaffUser(req)) {
+    res.status(403).json({ error: 'Permisos insuficientes' });
+    return;
+  }
+  const membersPath = getCompanyFile(companyId, 'gym/members.json');
+  const members = loadJson<GymMembership[]>(membersPath, []).filter((m) => m.id !== req.params.id);
+  saveJson(membersPath, members);
+  broadcastGymState(companyId);
+  res.json({ success: true });
+});
+
+app.post('/api/gym/promos', requireAdmin, (req: AuthedRequest, res) => {
+  const companyId = req.auth!.companyId;
+  if (!isCompanyGymEnabled(companyId)) {
+    res.status(403).json({ error: 'Módulo de Gimnasio no activo' });
+    return;
+  }
+  const body = req.body as Partial<GymPromotion>;
+  if (!body.nombre?.trim()) {
+    res.status(400).json({ error: 'Nombre de promoción obligatorio' });
+    return;
+  }
+
+  const p = getCompanyFile(companyId, 'gym/promos.json');
+  const promos = loadJson<GymPromotion[]>(p, []);
+  const item: GymPromotion = {
+    id: body.id || `gpromo_${Date.now()}`,
+    nombre: body.nombre.trim(),
+    tipo: body.tipo || 'general',
+    personasIncluidas: Math.max(1, Number(body.personasIncluidas || 1)),
+    mesesIncluidos: Math.max(0, Number(body.mesesIncluidos || 0)),
+    aniosIncluidos: Math.max(0, Number(body.aniosIncluidos || 0)),
+    descuentoPorcentaje: Math.max(0, Math.min(100, Number(body.descuentoPorcentaje || 0))),
+    precioPromocional: Math.max(0, Number(body.precioPromocional || 0)),
+    numeroPagosPermitidos: Math.max(1, Number(body.numeroPagosPermitidos || 1)),
+    descripcion: (body.descripcion || '').trim(),
+    activa: body.activa !== false,
+  };
+  const idx = promos.findIndex((x) => x.id === item.id);
+  if (idx >= 0) promos[idx] = item;
+  else promos.push(item);
+  saveJson(p, promos);
+  broadcastGymState(companyId);
+  res.json(item);
+});
+
+app.delete('/api/gym/promos/:id', requireAdmin, (req: AuthedRequest, res) => {
+  const companyId = req.auth!.companyId;
+  const p = getCompanyFile(companyId, 'gym/promos.json');
+  const promos = loadJson<GymPromotion[]>(p, []).filter((x) => x.id !== req.params.id);
+  saveJson(p, promos);
+  broadcastGymState(companyId);
+  res.json({ success: true });
+});
+
+app.post('/api/gym/routines', requireUserAuth, (req: AuthedRequest, res) => {
+  const companyId = req.auth!.companyId;
+  if (!isCompanyGymEnabled(companyId) || !isGymStaffUser(req)) {
+    res.status(403).json({ error: 'Permisos de staff de Gimnasio requeridos' });
+    return;
+  }
+  const actor = req.auth!.username!;
+  const body = req.body as Partial<GymRoutine>;
+  if (!body.titulo?.trim()) {
+    res.status(400).json({ error: 'El título de la rutina es obligatorio' });
+    return;
+  }
+
+  const p = getCompanyFile(companyId, 'gym/routines.json');
+  const routines = loadJson<GymRoutine[]>(p, []);
+  const existing = body.id ? routines.find((r) => r.id === body.id) : undefined;
+  const item: GymRoutine = {
+    id: existing?.id || `grut_${Date.now()}`,
+    titulo: body.titulo.trim(),
+    categoria: (body.categoria || 'Fuerza').trim(),
+    nivel: body.nivel || 'Intermedio',
+    descripcion: (body.descripcion || '').trim(),
+    ejercicios: Array.isArray(body.ejercicios) ? body.ejercicios : existing?.ejercicios || [],
+    imagenes: Array.isArray(body.imagenes) ? body.imagenes : existing?.imagenes || [],
+    visualSpec: body.visualSpec ?? existing?.visualSpec,
+    creadoPor: existing?.creadoPor || actor,
+    fechaCreacion: existing?.fechaCreacion || formatDate10(new Date()),
+  };
+  if (existing) {
+    const idx = routines.findIndex((r) => r.id === existing.id);
+    routines[idx] = item;
+  } else {
+    routines.push(item);
+  }
+  saveJson(p, routines);
+  broadcastGymState(companyId);
+  res.json(item);
+});
+
+app.delete('/api/gym/routines/:id', requireUserAuth, (req: AuthedRequest, res) => {
+  const companyId = req.auth!.companyId;
+  if (!isCompanyGymEnabled(companyId) || !isGymStaffUser(req)) {
+    res.status(403).json({ error: 'Permisos insuficientes' });
+    return;
+  }
+  const p = getCompanyFile(companyId, 'gym/routines.json');
+  const routines = loadJson<GymRoutine[]>(p, []).filter((r) => r.id !== req.params.id);
+  saveJson(p, routines);
+  broadcastGymState(companyId);
+  res.json({ success: true });
+});
+
+app.post('/api/gym/visits', requireUserAuth, (req: AuthedRequest, res) => {
+  const companyId = req.auth!.companyId;
+  if (!isCompanyGymEnabled(companyId)) {
+    res.status(403).json({ error: 'Módulo de Gimnasio no activo' });
+    return;
+  }
+  const actor = req.auth!.username!;
+  const me = getAuthedUserRecord(req);
+  const staff = isGymStaffUser(req);
+  const { memberId, rutinaId, rutinaTitulo, notas } = req.body as {
+    memberId?: string;
+    rutinaId?: string;
+    rutinaTitulo?: string;
+    notas?: string;
+  };
+
+  const members = loadJson<GymMembership[]>(getCompanyFile(companyId, 'gym/members.json'), []);
+  const routines = loadJson<GymRoutine[]>(getCompanyFile(companyId, 'gym/routines.json'), []);
+
+  let targetMember: GymMembership | undefined;
+  if (staff && memberId) {
+    targetMember = members.find((m) => m.id === memberId);
+  } else {
+    targetMember = members.find(
+      (m) =>
+        (memberId && m.id === memberId && m.usuarioVinculado?.toLowerCase() === actor.toLowerCase()) ||
+        m.usuarioVinculado?.toLowerCase() === actor.toLowerCase() ||
+        m.nombre.toLowerCase() === actor.toLowerCase() ||
+        (me?.correo && m.correo && m.correo.toLowerCase() === me.correo.toLowerCase())
+    );
+  }
+
+  const resolvedRoutine = rutinaId ? routines.find((r) => r.id === rutinaId) : undefined;
+  const now = new Date();
+  const visit: GymVisitRecord = {
+    id: `gvis_${Date.now()}`,
+    memberId: targetMember?.id || `usr_${actor}`,
+    memberName: targetMember?.nombre || actor,
+    usuarioVinculado: targetMember?.usuarioVinculado || actor,
+    fecha: formatDate10(now),
+    hora: formatTime12h(now),
+    rutinaId: resolvedRoutine?.id || rutinaId || '',
+    rutinaTitulo: resolvedRoutine?.titulo || rutinaTitulo || 'Entrenamiento libre',
+    notas: (notas || '').trim(),
+    registradoPor: actor,
+  };
+
+  const visitsPath = getCompanyFile(companyId, 'gym/visits.json');
+  const visits = loadJson<GymVisitRecord[]>(visitsPath, []);
+  visits.unshift(visit);
+  saveJson(visitsPath, visits);
+  broadcastGymState(companyId);
+  res.json(visit);
+});
+
+app.post('/api/gym/generate-routine-visual', requireUserAuth, async (req: AuthedRequest, res) => {
+  const companyId = req.auth!.companyId;
+  if (!isCompanyGymEnabled(companyId) || !isGymStaffUser(req)) {
+    res.status(403).json({ error: 'Permisos de staff de Gimnasio requeridos' });
+    return;
+  }
+  const { titulo, categoria, nivel, descripcion } = req.body as {
+    titulo?: string;
+    categoria?: string;
+    nivel?: string;
+    descripcion?: string;
+  };
+  if (!titulo?.trim()) {
+    res.status(400).json({ error: 'Ingresa el título o enfoque de la rutina para generar la lámina visual' });
+    return;
+  }
+
+  const lower = `${titulo} ${categoria || ''} ${descripcion || ''}`.toLowerCase();
+  const inferPose = (): GymRoutineVisualSpec['poseKey'] => {
+    if (lower.includes('pecho') || lower.includes('bench') || lower.includes('press')) return 'bench_press';
+    if (lower.includes('pierna') || lower.includes('sentadilla') || lower.includes('squat') || lower.includes('glute'))
+      return 'squat';
+    if (lower.includes('peso muerto') || lower.includes('deadlift') || lower.includes('femoral')) return 'deadlift';
+    if (lower.includes('espalda') || lower.includes('dominada') || lower.includes('pull')) return 'pullup';
+    if (lower.includes('abdom') || lower.includes('core') || lower.includes('plancha')) return 'plank';
+    if (lower.includes('cardio') || lower.includes('hiit') || lower.includes('correr') || lower.includes('bici'))
+      return 'cardio';
+    if (lower.includes('estir') || lower.includes('movil') || lower.includes('yoga')) return 'stretch';
+    return 'dumbbell';
+  };
+
+  const fallbackSpec: GymRoutineVisualSpec = {
+    poseKey: inferPose(),
+    muscleFocus: categoria?.trim() || 'Cuerpo Completo',
+    accentHex: '#06b6d4',
+    coachTips: [
+      'Controla la respiración: inhala al bajar, exhala al empujar.',
+      'Mantén la espalda neutra y el abdomen firme en todo el recorrido.',
+      'Completa 5 min de movilidad articular antes de iniciar.',
+    ],
+    visualSummary: `Guía visual técnica para ${titulo.trim()} (${nivel || 'Intermedio'}).`,
+  };
+
+  const ai = getServerGemini();
+  if (!ai) {
+    res.status(503).json({ error: 'La generación con IA requiere configurar GEMINI_API_KEY en el servidor.' });
+    return;
+  }
+
+  try {
+    const prompt = `Eres un entrenador profesional de gimnasio y diseñador de láminas técnicas fitness.
+Genera una especificación visual en español para una lámina/infografía de entrenamiento con estos datos:
+- Título: ${titulo.trim()}
+- Categoría / Grupo muscular: ${categoria || 'General'}
+- Nivel: ${nivel || 'Intermedio'}
+- Descripción: ${descripcion || 'Rutina de gimnasio'}
+
+Devuelve JSON estricto con:
+- poseKey: uno de ["bench_press","squat","deadlift","pullup","plank","cardio","dumbbell","stretch"]
+- muscleFocus: texto corto del grupo muscular principal (max 30 chars)
+- accentHex: color hex vibrante acorde (ej. "#06b6d4", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6")
+- coachTips: arreglo de exactamente 3 consejos técnicos breves y claros para el socio
+- visualSummary: resumen motivacional y técnico de 1 frase
+- suggestedExercises: arreglo de 3 a 4 ejercicios sugeridos ({ nombre, grupoMuscular, series, repeticiones, descanso })`;
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-4-hydrogen',
+      input: prompt,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            poseKey: {
+              type: 'string',
+              enum: ['bench_press', 'squat', 'deadlift', 'pullup', 'plank', 'cardio', 'dumbbell', 'stretch'],
+            },
+            muscleFocus: { type: 'string' },
+            accentHex: { type: 'string' },
+            coachTips: { type: 'array', items: { type: 'string' } },
+            visualSummary: { type: 'string' },
+            suggestedExercises: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  nombre: { type: 'string' },
+                  grupoMuscular: { type: 'string' },
+                  series: { type: 'string' },
+                  repeticiones: { type: 'string' },
+                  descanso: { type: 'string' },
+                },
+                required: ['nombre', 'grupoMuscular', 'series', 'repeticiones', 'descanso'],
+              },
+            },
+          },
+          required: ['poseKey', 'muscleFocus', 'accentHex', 'coachTips', 'visualSummary', 'suggestedExercises'],
+        },
+      },
+    });
+
+    const textOut = interaction.output_text?.trim() || '{}';
+    const parsed = JSON.parse(textOut);
+    const validPoses = ['bench_press', 'squat', 'deadlift', 'pullup', 'plank', 'cardio', 'dumbbell', 'stretch'];
+    const visualSpec: GymRoutineVisualSpec = {
+      poseKey: validPoses.includes(parsed.poseKey) ? parsed.poseKey : inferPose(),
+      muscleFocus: String(parsed.muscleFocus || fallbackSpec.muscleFocus).slice(0, 40),
+      accentHex: /^#[0-9a-fA-F]{6}$/.test(String(parsed.accentHex || '')) ? parsed.accentHex : '#06b6d4',
+      coachTips:
+        Array.isArray(parsed.coachTips) && parsed.coachTips.length > 0
+          ? parsed.coachTips.slice(0, 4).map((t: unknown) => String(t))
+          : fallbackSpec.coachTips,
+      visualSummary: String(parsed.visualSummary || fallbackSpec.visualSummary),
+    };
+    res.json({
+      visualSpec,
+      suggestedExercises: Array.isArray(parsed.suggestedExercises) ? parsed.suggestedExercises.slice(0, 6) : [],
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Error al generar lámina con Gemini';
+    res.status(502).json({ error: message });
+  }
+});
+
+app.post('/api/gym/save-routine-poster', requireUserAuth, (req: AuthedRequest, res) => {
+  const companyId = req.auth!.companyId;
+  if (!isCompanyGymEnabled(companyId) || !isGymStaffUser(req)) {
+    res.status(403).json({ error: 'Permisos insuficientes' });
+    return;
+  }
+  const { routineId, imageDataUrl } = req.body as { routineId?: string; imageDataUrl?: string };
+  if (!imageDataUrl || typeof imageDataUrl !== 'string') {
+    res.status(400).json({ error: 'Imagen requerida' });
+    return;
+  }
+  const match = imageDataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
+  if (!match) {
+    res.status(400).json({ error: 'Formato de imagen inválido (usa PNG/JPG/WEBP)' });
+    return;
+  }
+  const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+  const buffer = Buffer.from(match[2], 'base64');
+  if (!validateStorageQuota(companyId, buffer.length)) {
+    res.status(413).json({ error: 'Límite de almacenamiento excedido' });
+    return;
+  }
+
+  const uploadsDir = getCompanyUploadsDir(companyId);
+  const filename = `gym_poster_${Date.now()}_${Math.floor(Math.random() * 1000)}.${ext}`;
+  const fullPath = resolveInside(uploadsDir, filename);
+  fs.writeFileSync(fullPath, buffer);
+  const url = `/api/uploads/${encodeURIComponent(companyId)}/${encodeURIComponent(filename)}`;
+
+  if (routineId) {
+    const p = getCompanyFile(companyId, 'gym/routines.json');
+    const routines = loadJson<GymRoutine[]>(p, []);
+    const target = routines.find((r) => r.id === routineId);
+    if (target) {
+      target.imagenes = [...(target.imagenes || []), url];
+      saveJson(p, routines);
+      broadcastGymState(companyId);
+    }
+  }
+
+  res.json({ url });
+});
+
+// ==========================================
 // ACCOUNTING
 // ==========================================
 app.post('/api/accounting/expenses', requireAdmin, (req: AuthedRequest, res) => {
@@ -2599,12 +3737,14 @@ app.post('/api/admin/users', requireAdmin, (req: AuthedRequest, res) => {
   const comp = loadCompanies().find((c) => c.id === companyId);
   const allowPos = comp ? Boolean(comp.modulos?.punto_venta) : true;
   const allowRest = comp ? Boolean(comp.modulos?.restaurante) : true;
+  const allowGym = comp ? Boolean(comp.modulos?.gimnasio || comp.renta?.gimnasio?.activa) : true;
 
   const clampModulos = (raw?: UserRecord['modulos']): UserRecord['modulos'] => {
     const base: UserRecord['modulos'] = raw || {
       archivos: true,
       punto_venta: allowPos,
       restaurante: allowRest,
+      gimnasio: allowGym,
       contabilidad: false,
       configuracion: false,
       ventas: allowPos,
@@ -2612,7 +3752,11 @@ app.post('/api/admin/users', requireAdmin, (req: AuthedRequest, res) => {
       restaurante_meseros: allowRest,
       restaurante_cocina: allowRest,
       restaurante_caja: allowRest,
+      gimnasio_coach: allowGym,
+      gimnasio_cliente: false,
     };
+    const gymCoach = allowGym && Boolean(base.gimnasio_coach);
+    const gymClient = allowGym && Boolean(base.gimnasio_cliente) && !gymCoach;
     return {
       ...base,
       punto_venta: allowPos && Boolean(base.punto_venta),
@@ -2622,6 +3766,9 @@ app.post('/api/admin/users', requireAdmin, (req: AuthedRequest, res) => {
       restaurante_meseros: allowRest && Boolean(base.restaurante_meseros ?? base.restaurante),
       restaurante_cocina: allowRest && Boolean(base.restaurante_cocina ?? base.restaurante),
       restaurante_caja: allowRest && Boolean(base.restaurante_caja ?? base.restaurante),
+      gimnasio: allowGym && Boolean(base.gimnasio || gymCoach || gymClient),
+      gimnasio_coach: gymCoach,
+      gimnasio_cliente: gymClient,
     };
   };
 
@@ -2686,7 +3833,7 @@ app.post('/api/admin/users', requireAdmin, (req: AuthedRequest, res) => {
   broadcastToCompany(
     companyId,
     'usuarios_chat_actualizados',
-    updated.map((u) => ({ nombre: u.nombre, correo: u.correo, role: u.role }))
+    updated.map((u) => ({ nombre: u.nombre, correo: u.correo, role: u.role, modulos: u.modulos }))
   );
   res.json(updated.map(sanitizeUserPublic));
 });
@@ -2713,7 +3860,7 @@ app.delete('/api/admin/users/:id', requireAdmin, (req: AuthedRequest, res) => {
   broadcastToCompany(
     companyId,
     'usuarios_chat_actualizados',
-    updated.map((u) => ({ nombre: u.nombre, correo: u.correo, role: u.role }))
+    updated.map((u) => ({ nombre: u.nombre, correo: u.correo, role: u.role, modulos: u.modulos }))
   );
   res.json(updated.map(sanitizeUserPublic));
 });
@@ -2768,6 +3915,7 @@ function sanitizeCompanyList(companies: CompanyRecord[]) {
     id: c.id,
     nombre: c.nombre,
     rfc: c.rfc,
+    fiscal: c.fiscal,
     correo: c.correo,
     almacenaje: c.almacenaje,
     vencimiento: c.vencimiento,
@@ -2785,10 +3933,11 @@ app.get('/api/master/companies', requireMasterCreator, (_req, res) => {
 });
 
 app.post('/api/master/companies', requireMasterCreator, (req, res) => {
-  const { id, nombre, rfc, correo, password, almacenaje, vencimiento, status, plan, renta, modulos } = req.body as {
+  const { id, nombre, rfc, fiscal, correo, password, almacenaje, vencimiento, status, plan, renta, modulos } = req.body as {
     id?: string;
     nombre: string;
     rfc?: string;
+    fiscal?: FiscalData;
     correo: string;
     password?: string;
     almacenaje?: number;
@@ -2808,6 +3957,7 @@ app.post('/api/master/companies', requireMasterCreator, (req, res) => {
     if (!r) return baseMods;
     const posAct = Boolean(r.tienda?.activa);
     const restAct = Boolean(r.restaurante?.activa);
+    const gymAct = Boolean(r.gimnasio?.activa);
     return {
       ...baseMods,
       punto_venta: posAct,
@@ -2817,6 +3967,8 @@ app.post('/api/master/companies', requireMasterCreator, (req, res) => {
       restaurante_meseros: restAct,
       restaurante_cocina: restAct,
       restaurante_caja: restAct,
+      gimnasio: gymAct,
+      gimnasio_coach: gymAct,
     };
   };
 
@@ -2828,7 +3980,8 @@ app.post('/api/master/companies', requireMasterCreator, (req, res) => {
       return;
     }
     existing.nombre = nombre.trim();
-    existing.rfc = rfc || existing.rfc;
+    existing.rfc = fiscal?.rfc || rfc || existing.rfc;
+    if (fiscal) existing.fiscal = fiscal;
     existing.correo = cleanEmail;
     if (password?.trim()) existing.passwordHash = hashPassword(password.trim());
     existing.almacenaje = Number(almacenaje ?? existing.almacenaje ?? 0);
@@ -2852,6 +4005,7 @@ app.post('/api/master/companies', requireMasterCreator, (req, res) => {
       archivos: true,
       punto_venta: true,
       restaurante: true,
+      gimnasio: Boolean(renta?.gimnasio?.activa),
       contabilidad: true,
       configuracion: true,
       ventas: true,
@@ -2861,7 +4015,8 @@ app.post('/api/master/companies', requireMasterCreator, (req, res) => {
     companies.push({
       id: newId,
       nombre: nombre.trim(),
-      rfc: rfc || 'Pendiente',
+      rfc: fiscal?.rfc || rfc || 'Pendiente',
+      fiscal,
       correo: cleanEmail,
       passwordHash: hashPassword(password.trim()),
       almacenaje: Number(almacenaje || 0),
@@ -2945,6 +4100,7 @@ app.post('/api/master/companies/:id/subscription', requireCkriecsSuperAdmin, (re
     target.renta = renta;
     const posAct = Boolean(renta.tienda?.activa);
     const restAct = Boolean(renta.restaurante?.activa);
+    const gymAct = Boolean(renta.gimnasio?.activa);
     target.modulos = {
       ...target.modulos,
       punto_venta: posAct,
@@ -2954,6 +4110,8 @@ app.post('/api/master/companies/:id/subscription', requireCkriecsSuperAdmin, (re
       restaurante_meseros: restAct,
       restaurante_cocina: restAct,
       restaurante_caja: restAct,
+      gimnasio: gymAct,
+      gimnasio_coach: gymAct,
     };
   }
 

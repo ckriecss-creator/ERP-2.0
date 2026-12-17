@@ -36,8 +36,21 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   }
 }
 
+export const CREATOR_EMAILS = ['ckriecss@gmail.com', 'ckriecs@gmail.com'] as const;
+
+export function isCreatorEmail(email?: string | null): boolean {
+  const clean = (email || '').trim().toLowerCase();
+  if (!clean) return false;
+  const envEmail = process.env.MASTER_ADMIN_EMAIL?.trim().toLowerCase();
+  return (
+    (Boolean(envEmail) && clean === envEmail) ||
+    clean === 'ckriecss@gmail.com' ||
+    clean === 'ckriecs@gmail.com'
+  );
+}
+
 export interface SessionTokenPayload {
-  type: 'company' | 'user';
+  type: 'company' | 'user' | 'google_setup';
   companyId: string;
   userId?: string;
   username?: string;
@@ -90,7 +103,7 @@ export interface AuthedRequest extends Request {
 
 export function requireCompanyAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const payload = verifyToken(extractBearerToken(req));
-  if (!payload) {
+  if (!payload || (payload.type !== 'company' && payload.type !== 'user')) {
     res.status(401).json({ error: 'Sesión de empresa requerida' });
     return;
   }
@@ -130,10 +143,8 @@ export function requireMasterCreator(req: AuthedRequest, res: Response, next: Ne
 
 export function requireCkriecsSuperAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
   requireMasterCreator(req, res, () => {
-    const allowedEmail = (process.env.MASTER_ADMIN_EMAIL || 'ckriecss@gmail.com').trim().toLowerCase();
-    const actorEmail = (req.auth?.email || '').trim().toLowerCase();
-    if (actorEmail !== allowedEmail && actorEmail !== 'ckriecss@gmail.com') {
-      res.status(403).json({ error: 'Solo la cuenta maestra ckriecss@gmail.com puede autorizar tiempos y suscripciones' });
+    if (!isCreatorEmail(req.auth?.email)) {
+      res.status(403).json({ error: 'Solo las cuentas creadoras maestras pueden autorizar tiempos y suscripciones' });
       return;
     }
     next();

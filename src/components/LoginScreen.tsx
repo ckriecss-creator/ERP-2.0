@@ -1,5 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { Building2, CheckCircle2, KeyRound, Server, ShieldCheck, Sparkles, UserCheck } from 'lucide-react';
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  KeyRound,
+  Lock,
+  Mail,
+  Server,
+  Sparkles,
+  UserCheck,
+  UserPlus,
+} from 'lucide-react';
 import { apiRequest, buildUploadUrl, setAuthToken, setCompanyToken } from '../lib/api';
 import { syncCompanyToCloud } from '../lib/cloudMirror';
 import { googleSignIn } from '../lib/googleAuth';
@@ -9,14 +20,21 @@ import {
   getEffectiveServerOrigin,
   setCustomServerBaseUrl,
 } from '../lib/serverConnection';
-import type { PublicCompany, PublicUser, RentActivityMode } from '../types/erp';
+import type { FiscalData, PublicCompany, PublicUser } from '../types/erp';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface LoginScreenProps {
   onAuthenticated: (token: string, company: PublicCompany, user: PublicUser) => void;
 }
 
-type AuthStep = 'bootstrap' | 'company_login' | 'register' | 'renew' | 'first_admin' | 'user_login';
+type AuthStep =
+  | 'google_entry'
+  | 'google_company_setup'
+  | 'manual_register'
+  | 'company_login'
+  | 'first_admin'
+  | 'user_login'
+  | 'renew';
 
 const REMEMBER_KEY = 'cistek_remembered_company';
 
@@ -52,7 +70,7 @@ function loadRememberedCompany(): PublicCompany | null {
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
-  const [step, setStep] = useState<AuthStep>('company_login');
+  const [step, setStep] = useState<AuthStep>('google_entry');
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -60,37 +78,39 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [rememberDevice, setRememberDevice] = useState(true);
   const [isNewTrialCompany, setIsNewTrialCompany] = useState(false);
 
-  // Bootstrap master creator state
-  const [bootEmail, setBootEmail] = useState('ckriecss@gmail.com');
-  const [bootName, setBootName] = useState('Ckriecs');
-  const [bootPass, setBootPass] = useState('');
+  // Google onboarding state
+  const [setupToken, setSetupToken] = useState('');
+  const [setupGoogleEmail, setSetupGoogleEmail] = useState('');
+  const [setupCompanyName, setSetupCompanyName] = useState('');
+  const [setupUsername, setSetupUsername] = useState('');
+  const [setupPassword, setSetupPassword] = useState('');
+  const [setupActs, setSetupActs] = useState<string[]>(['tienda']);
+  const [setupShowFiscal, setSetupShowFiscal] = useState(false);
+  const [setupFiscal, setSetupFiscal] = useState<FiscalData>({});
 
-  // Company state
+  // Direct email/password login on main entry
+  const [directEmail, setDirectEmail] = useState('');
+  const [directPass, setDirectPass] = useState('');
+
+  // Account & company creation (Google linking is inside user panel after sign-in)
+  const [manNombre, setManNombre] = useState('');
+  const [manCorreo, setManCorreo] = useState('');
+  const [manAdminName, setManAdminName] = useState('');
+  const [manAdminPass, setManAdminPass] = useState('');
+  const [manAdminFullname, setManAdminFullname] = useState('');
+  const [manAdminTel, setManAdminTel] = useState('');
+  const [manActs, setManActs] = useState<string[]>(['tienda']);
+  const [manShowFiscal, setManShowFiscal] = useState(false);
+  const [manFiscal, setManFiscal] = useState<FiscalData>({});
+
+  // Manual company login
+  const [compLoginEmail, setCompLoginEmail] = useState('');
+  const [compLoginPass, setCompLoginPass] = useState('');
+
+  // Connected branch state (remembered device for shift workers)
   const [connectedCompany, setConnectedCompany] = useState<PublicCompany | null>(null);
-  const [compEmail, setCompEmail] = useState('');
-  const [compPass, setCompPass] = useState('');
-
-  // Employee login state
   const [userIdentifier, setUserIdentifier] = useState('');
   const [userPass, setUserPass] = useState('');
-
-  // Register company state
-  const [regCompany, setRegCompany] = useState('');
-  const [regEmail, setRegEmail] = useState('');
-  const [regCompPass, setRegCompPass] = useState('');
-  const [regAdminUser, setRegAdminUser] = useState('');
-  const [regAdminPass, setRegAdminPass] = useState('');
-  const [regAdminFull, setRegAdminFull] = useState('');
-  const [regAdminTel, setRegAdminTel] = useState('');
-  const [regAdminEmail, setRegAdminEmail] = useState('');
-  const [regAdminDir, setRegAdminDir] = useState('');
-  const [regActividad, setRegActividad] = useState<RentActivityMode>('tienda');
-
-  // Real-Time Server connection (for PC EXE & Android APK sync)
-  const [serverOpen, setServerOpen] = useState(false);
-  const [serverUrlInput, setServerUrlInput] = useState(() => getCustomServerBaseUrl());
-  const [serverStatusMsg, setServerStatusMsg] = useState('');
-  const [lanIps, setLanIps] = useState<string[]>([]);
 
   // First admin fallback state
   const [firstAdminName, setFirstAdminName] = useState('');
@@ -101,22 +121,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [renewEmail, setRenewEmail] = useState('');
   const [renewKey, setRenewKey] = useState('');
 
+  // Real-Time Server connection (for PC EXE & Android APK sync)
+  const [serverOpen, setServerOpen] = useState(false);
+  const [serverUrlInput, setServerUrlInput] = useState(() => getCustomServerBaseUrl());
+  const [serverStatusMsg, setServerStatusMsg] = useState('');
+  const [lanIps, setLanIps] = useState<string[]>([]);
+
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const res = await apiRequest<{
-          masterBootstrapped: boolean;
-          defaultCreatorEmail: string;
-        }>('/api/auth/status');
-        if (!active) return;
-
-        if (!res.masterBootstrapped) {
-          setBootEmail(res.defaultCreatorEmail || 'ckriecss@gmail.com');
-          setStep('bootstrap');
-          return;
-        }
-
         const remembered = loadRememberedCompany();
         if (remembered?.id) {
           try {
@@ -139,11 +153,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
               setStep('renew');
             } else {
               clearRememberedCompany();
+              setStep('google_entry');
             }
           }
+        } else {
+          setStep('google_entry');
         }
       } catch {
-        // Keep default login step
+        if (active) setStep('google_entry');
       } finally {
         if (active) setLoading(false);
       }
@@ -153,22 +170,160 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     };
   }, []);
 
-  const handleBootstrapMaster = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const toggleActivity = (list: string[], setList: React.Dispatch<React.SetStateAction<string[]>>, key: string) => {
+    setList((prev) => {
+      if (prev.includes(key)) {
+        return prev.length > 1 ? prev.filter((k) => k !== key) : prev;
+      }
+      return [...prev, key];
+    });
+  };
+
+  const handleGoogleLogin = async () => {
     setError('');
+    setSuccess('');
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ token: string; company: PublicCompany; user: PublicUser }>(
-        '/api/auth/bootstrap-master',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            correo: bootEmail,
-            nombre: bootName,
-            password: bootPass,
-          }),
+      const { accessToken } = await googleSignIn();
+      const rawRes = await fetch(buildApiUrl('/api/auth/google-login'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({ companyId: connectedCompany?.id }),
+      });
+      const data = await rawRes.json();
+      if (!rawRes.ok) {
+        if (data?.expired) {
+          setRenewEmail(data.correo || '');
+          setStep('renew');
         }
-      );
+        throw new Error(data?.error || 'Error al iniciar sesión con Google');
+      }
+
+      if (data.mode === 'user') {
+        if (rememberDevice && data.company?.id !== 'master') {
+          saveRememberedCompany(data.company);
+        }
+        void syncCompanyToCloud(data.company, {
+          username: data.user?.nombre,
+          role: data.user?.role,
+        });
+        setAuthToken(data.token);
+        onAuthenticated(data.token, data.company, data.user);
+      } else if (data.mode === 'needs_company_setup') {
+        setSetupToken(data.setupToken || '');
+        setSetupGoogleEmail(data.googleEmail || '');
+        const suggestedUser = (data.googleName || data.googleEmail?.split('@')[0] || 'Admin')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 40);
+        setSetupUsername(suggestedUser);
+        setSetupCompanyName('');
+        setSetupPassword('');
+        setSetupActs(['tienda']);
+        setSetupShowFiscal(false);
+        setSetupFiscal({});
+        setStep('google_company_setup');
+      } else if (data.mode === 'company') {
+        setCompanyToken(data.companyToken);
+        setConnectedCompany(data.company);
+        setIsNewTrialCompany(Boolean(data.isNewCompany));
+        if (rememberDevice) saveRememberedCompany(data.company);
+        void syncCompanyToCloud(data.company, {
+          plan: data.company.plan || 'Prueba 30 Días',
+          role: 'admin',
+        });
+        setFirstAdminEmail(data.company?.correo || '');
+        setStep(data.needsFirstAdmin ? 'first_admin' : 'user_login');
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDirectEmailLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setSuccess('');
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{
+        mode: 'user' | 'company';
+        token?: string;
+        companyToken?: string;
+        needsFirstAdmin?: boolean;
+        company: PublicCompany;
+        user?: PublicUser;
+      }>('/api/auth/direct-email-login', {
+        method: 'POST',
+        body: JSON.stringify({
+          correo: directEmail,
+          password: directPass,
+        }),
+      });
+      if (res.mode === 'user' && res.token && res.user) {
+        if (rememberDevice && res.company?.id !== 'master') {
+          saveRememberedCompany(res.company);
+        }
+        setAuthToken(res.token);
+        onAuthenticated(res.token, res.company, res.user);
+      } else if (res.mode === 'company' && res.companyToken) {
+        setCompanyToken(res.companyToken);
+        setConnectedCompany(res.company);
+        if (rememberDevice) saveRememberedCompany(res.company);
+        setFirstAdminEmail(res.company?.correo || directEmail);
+        setStep(res.needsFirstAdmin ? 'first_admin' : 'user_login');
+      }
+    } catch (err) {
+      const apiErr = err as Error & { expired?: boolean; correo?: string };
+      if (apiErr.expired) {
+        setRenewEmail(apiErr.correo || directEmail);
+        setStep('renew');
+      }
+      setError(apiErr.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleManualRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setSuccess('');
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{
+        success: boolean;
+        token: string;
+        company: PublicCompany;
+        user: PublicUser;
+      }>('/api/auth/company-register', {
+        method: 'POST',
+        body: JSON.stringify({
+          reg_nombre: manNombre,
+          reg_correo: manCorreo,
+          reg_password: manAdminPass,
+          reg_admin: manAdminName,
+          reg_admin_pass: manAdminPass,
+          reg_admin_fullname: manAdminFullname,
+          reg_admin_tel: manAdminTel,
+          reg_admin_email: manCorreo,
+          reg_actividades: manActs,
+          fiscal: manShowFiscal ? manFiscal : undefined,
+        }),
+      });
+      if (rememberDevice && res.company) {
+        saveRememberedCompany(res.company);
+      }
+      void syncCompanyToCloud(res.company, {
+        plan: res.company?.plan || 'Prueba 30 Días',
+        username: res.user?.nombre,
+        role: 'admin',
+      });
       setAuthToken(res.token);
       onAuthenticated(res.token, res.company, res.user);
     } catch (err) {
@@ -181,61 +336,67 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const handleCompanyLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    setSuccess('');
     setSubmitting(true);
     try {
-      const res = await apiRequest<{
+      const data = await apiRequest<{
         companyToken: string;
         needsFirstAdmin: boolean;
         company: PublicCompany;
       }>('/api/auth/company-login', {
         method: 'POST',
-        body: JSON.stringify({ correo: compEmail, password: compPass }),
+        body: JSON.stringify({ correo: compLoginEmail, password: compLoginPass }),
       });
-      setCompanyToken(res.companyToken);
-      setConnectedCompany(res.company);
-      setIsNewTrialCompany(false);
-      if (rememberDevice) saveRememberedCompany(res.company);
-      else clearRememberedCompany();
-      setFirstAdminEmail(res.company.correo || '');
-      setStep(res.needsFirstAdmin ? 'first_admin' : 'user_login');
+      setCompanyToken(data.companyToken);
+      setConnectedCompany(data.company);
+      if (rememberDevice) saveRememberedCompany(data.company);
+      setFirstAdminEmail(data.company?.correo || '');
+      setStep(data.needsFirstAdmin ? 'first_admin' : 'user_login');
     } catch (err) {
       const apiErr = err as Error & { expired?: boolean; correo?: string };
-      setError(apiErr.message);
       if (apiErr.expired) {
-        setRenewEmail(apiErr.correo || compEmail);
+        setRenewEmail(apiErr.correo || compLoginEmail);
         setStep('renew');
       }
+      setError(apiErr.message);
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleRegisterCompany = async (e: React.FormEvent) => {
+  const handleCompleteGoogleSetup = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setSuccess('');
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ message: string }>('/api/auth/company-register', {
+      const rawRes = await fetch(buildApiUrl('/api/auth/google-complete-setup'), {
         method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${setupToken}`,
+        },
         body: JSON.stringify({
-          reg_nombre: regCompany,
-          reg_correo: regEmail,
-          reg_password: regCompPass,
-          reg_admin: regAdminUser,
-          reg_admin_pass: regAdminPass,
-          reg_admin_fullname: regAdminFull,
-          reg_admin_tel: regAdminTel,
-          reg_admin_email: regAdminEmail,
-          reg_admin_dir: regAdminDir,
-          reg_actividad: regActividad,
+          companyName: setupCompanyName,
+          username: setupUsername,
+          password: setupPassword,
+          actividades: setupActs,
+          fiscal: setupShowFiscal ? setupFiscal : undefined,
         }),
       });
-      setSuccess(res.message);
-      setCompEmail(regEmail);
-      setCompPass('');
-      setStep('company_login');
+      const data = await rawRes.json();
+      if (!rawRes.ok) {
+        throw new Error(data?.error || 'No se pudo crear la empresa.');
+      }
+      if (rememberDevice && data.company) {
+        saveRememberedCompany(data.company);
+      }
+      void syncCompanyToCloud(data.company, {
+        plan: data.company?.plan || 'Prueba 30 Días',
+        username: data.user?.nombre,
+        role: 'admin',
+      });
+      setAuthToken(data.token);
+      onAuthenticated(data.token, data.company, data.user);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -280,8 +441,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         method: 'POST',
         body: JSON.stringify({ correo: renewEmail, key: renewKey }),
       });
-      setSuccess(`Licencia renovada exitosamente hasta ${res.vencimiento}.`);
-      setStep('company_login');
+      setSuccess(`Licencia renovada exitosamente hasta ${res.vencimiento}. Inicia sesión para entrar.`);
+      setStep('google_entry');
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -316,64 +477,110 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     }
   };
 
-  const handleGoogleLogin = async () => {
-    setError('');
-    setSuccess('');
-    setSubmitting(true);
-    try {
-      const { accessToken } = await googleSignIn();
-      const rawRes = await fetch(buildApiUrl('/api/auth/google-login'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({ companyId: connectedCompany?.id }),
-      });
-      const data = await rawRes.json();
-      if (!rawRes.ok) {
-        if (data?.expired) {
-          setRenewEmail(data.correo || '');
-          setStep('renew');
-        }
-        throw new Error(data?.error || 'Error al iniciar sesión con Google');
-      }
+  const renderActivitySelector = (
+    selected: string[],
+    setSelected: React.Dispatch<React.SetStateAction<string[]>>
+  ) => (
+    <div>
+      <label className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-300">
+        Actividades de la Empresa * (puedes elegir una o varias)
+      </label>
+      <div className="grid grid-cols-3 gap-2">
+        {[
+          { key: 'tienda', label: 'Tienda POS' },
+          { key: 'restaurante', label: 'Restaurante' },
+          { key: 'gimnasio', label: 'Gimnasio' },
+        ].map((act) => {
+          const active = selected.includes(act.key);
+          return (
+            <button
+              key={act.key}
+              type="button"
+              onClick={() => toggleActivity(selected, setSelected, act.key)}
+              className={`min-h-[38px] rounded-xl border px-2 text-xs font-bold transition ${
+                active
+                  ? 'border-blue-500 bg-blue-600 text-white shadow-xs'
+                  : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+              }`}
+            >
+              {act.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
 
-      if (data.mode === 'user') {
-        if (rememberDevice && data.company?.id !== 'master') {
-          saveRememberedCompany(data.company);
-        }
-        void syncCompanyToCloud(data.company, {
-          username: data.user?.nombre,
-          role: data.user?.role,
-        });
-        setAuthToken(data.token);
-        onAuthenticated(data.token, data.company, data.user);
-      } else if (data.mode === 'company') {
-        setCompanyToken(data.companyToken);
-        setConnectedCompany(data.company);
-        setIsNewTrialCompany(Boolean(data.isNewCompany));
-        if (rememberDevice) saveRememberedCompany(data.company);
-        void syncCompanyToCloud(data.company, {
-          plan: data.company.plan || 'Prueba 30 Días',
-          role: 'admin',
-        });
-        setFirstAdminEmail(data.company?.correo || '');
-        setStep(data.needsFirstAdmin ? 'first_admin' : 'user_login');
-      }
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setSubmitting(false);
-    }
-  };
+  const renderFiscalSection = (
+    open: boolean,
+    setOpen: React.Dispatch<React.SetStateAction<boolean>>,
+    fiscal: FiscalData,
+    setFiscal: React.Dispatch<React.SetStateAction<FiscalData>>
+  ) => (
+    <div className="rounded-xl border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/60">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-xs font-semibold text-slate-700 dark:text-slate-200"
+      >
+        <span>Datos Fiscales (Opcional · RFC, Razón Social, Régimen)</span>
+        {open ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+      </button>
+      {open && (
+        <div className="grid grid-cols-1 gap-2 border-t border-slate-200 p-3 dark:border-slate-800 sm:grid-cols-2">
+          <input
+            type="text"
+            value={fiscal.rfc || ''}
+            onChange={(e) => setFiscal((p) => ({ ...p, rfc: e.target.value.toUpperCase() }))}
+            placeholder="RFC (ej. XAXX010101000)"
+            className="min-h-[38px] rounded-lg border border-slate-200 bg-white px-3 text-xs uppercase dark:border-slate-700 dark:bg-slate-900"
+          />
+          <input
+            type="text"
+            value={fiscal.codigoPostal || ''}
+            onChange={(e) => setFiscal((p) => ({ ...p, codigoPostal: e.target.value }))}
+            placeholder="Código Postal Fiscal"
+            className="min-h-[38px] rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+          />
+          <input
+            type="text"
+            value={fiscal.razonSocial || ''}
+            onChange={(e) => setFiscal((p) => ({ ...p, razonSocial: e.target.value }))}
+            placeholder="Razón Social"
+            className="min-h-[38px] rounded-lg border border-slate-200 bg-white px-3 text-xs sm:col-span-2 dark:border-slate-700 dark:bg-slate-900"
+          />
+          <input
+            type="text"
+            value={fiscal.regimenFiscal || ''}
+            onChange={(e) => setFiscal((p) => ({ ...p, regimenFiscal: e.target.value }))}
+            placeholder="Régimen Fiscal (ej. 612 / 601)"
+            className="min-h-[38px] rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+          />
+          <input
+            type="text"
+            value={fiscal.usoCfdi || ''}
+            onChange={(e) => setFiscal((p) => ({ ...p, usoCfdi: e.target.value }))}
+            placeholder="Uso CFDI (ej. G03)"
+            className="min-h-[38px] rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+          />
+          <input
+            type="text"
+            value={fiscal.direccionFiscal || ''}
+            onChange={(e) => setFiscal((p) => ({ ...p, direccionFiscal: e.target.value }))}
+            placeholder="Dirección Fiscal completa"
+            className="min-h-[38px] rounded-lg border border-slate-200 bg-white px-3 text-xs sm:col-span-2 dark:border-slate-700 dark:bg-slate-900"
+          />
+        </div>
+      )}
+    </div>
+  );
 
-  const renderGoogleButton = (label = 'Iniciar sesión con Google') => (
+  const renderGoogleButton = (label = 'Iniciar Sesión con Google') => (
     <button
       type="button"
       disabled={submitting}
       onClick={handleGoogleLogin}
-      className="flex min-h-[44px] w-full items-center justify-center gap-3 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 shadow-xs transition-colors hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+      className="flex min-h-[48px] w-full items-center justify-center gap-3 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 shadow-xs transition-colors hover:bg-slate-50 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
     >
       <svg className="h-5 w-5 shrink-0" viewBox="0 0 48 48" aria-hidden="true">
         <path
@@ -393,7 +600,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
         />
       </svg>
-      <span>{label}</span>
+      <span>{submitting ? 'Conectando con Google...' : label}</span>
     </button>
   );
 
@@ -405,7 +612,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     setUserIdentifier('');
     setUserPass('');
     setError('');
-    setStep('company_login');
+    setStep('google_entry');
   };
 
   const handleTestAndSaveServer = async () => {
@@ -476,274 +683,316 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           </div>
         )}
 
-        {step === 'bootstrap' && (
-          <form onSubmit={handleBootstrapMaster} className="space-y-4">
-            <div className="flex items-center gap-2 text-blue-600 dark:text-blue-400">
-              <ShieldCheck className="h-5 w-5" />
+        {step === 'google_entry' && (
+          <div className="space-y-4">
+            <div className="text-center">
               <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-                Configuración Inicial (Creador)
+                Bienvenido a CISTek&apos;s ERP
               </h1>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                Inicia sesión con tu cuenta de Google o entra directamente con tu correo y contraseña.
+              </p>
             </div>
-            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-              Registra la cuenta maestra de Administrador General (Gmail y contraseña) para inicializar el ERP multi-empresa.
-            </p>
+
+            {renderGoogleButton('Iniciar Sesión con Google')}
+
+            <div className="relative flex items-center py-1">
+              <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
+              <span className="mx-3 shrink-0 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                o inicia sesión con correo
+              </span>
+              <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
+            </div>
+
+            <form onSubmit={handleDirectEmailLogin} className="space-y-2.5 text-left">
+              <div className="relative">
+                <Mail className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-slate-400" />
+                <input
+                  type="email"
+                  required
+                  value={directEmail}
+                  onChange={(e) => setDirectEmail(e.target.value)}
+                  placeholder="Correo electrónico"
+                  className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 pl-10 pr-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div className="relative">
+                <Lock className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-slate-400" />
+                <input
+                  type="password"
+                  required
+                  value={directPass}
+                  onChange={(e) => setDirectPass(e.target.value)}
+                  placeholder="Contraseña"
+                  className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 pl-10 pr-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60"
+              >
+                <UserCheck className="h-4 w-4" />
+                <span>{submitting ? 'Entrando...' : 'Iniciar Sesión'}</span>
+              </button>
+            </form>
+
+            <div className="border-t border-slate-200 pt-3 text-center dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setError('');
+                  setSuccess('');
+                  setStep('manual_register');
+                }}
+                className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-100 dark:hover:bg-slate-800"
+              >
+                <UserPlus className="h-4 w-4 text-emerald-500" />
+                <span>Crear cuenta</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 'manual_register' && (
+          <form onSubmit={handleManualRegister} className="space-y-3">
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                Correo Gmail (Creador Admin General)
-              </label>
+              <h1 className="text-lg font-bold text-slate-900 dark:text-white">Crear cuenta</h1>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Activa 30 días gratis para tu empresa. Una vez dentro podrás vincular tu cuenta de Google.
+              </p>
+            </div>
+
+            <input
+              type="text"
+              required
+              minLength={2}
+              value={manNombre}
+              onChange={(e) => setManNombre(e.target.value)}
+              placeholder="Nombre de la Empresa *"
+              className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+            />
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <input
                 type="email"
                 required
-                value={bootEmail}
-                onChange={(e) => setBootEmail(e.target.value)}
-                placeholder="ckriecss@gmail.com"
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
+                value={manCorreo}
+                onChange={(e) => setManCorreo(e.target.value)}
+                placeholder="Correo electrónico *"
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
               />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                Nombre de Usuario
-              </label>
-              <input
-                type="text"
-                required
-                value={bootName}
-                onChange={(e) => setBootName(e.target.value)}
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                Contraseña Maestra
-              </label>
               <input
                 type="password"
                 required
                 minLength={6}
-                value={bootPass}
-                onChange={(e) => setBootPass(e.target.value)}
-                placeholder="Define tu contraseña segura"
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
+                value={manAdminPass}
+                onChange={(e) => setManAdminPass(e.target.value)}
+                placeholder="Contraseña (6+ caracteres) *"
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
               />
             </div>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="min-h-[44px] w-full rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60"
-            >
-              {submitting ? 'Inicializando...' : 'Crear Cuenta Creador e Ingresar'}
-            </button>
-            <div className="relative flex items-center py-1">
-              <div className="grow border-t border-slate-200 dark:border-slate-800" />
-              <span className="mx-3 text-[11px] font-medium text-slate-400">o acceso directo</span>
-              <div className="grow border-t border-slate-200 dark:border-slate-800" />
-            </div>
-            {renderGoogleButton('Entrar con Google (Ckriecs)')}
-          </form>
-        )}
 
-        {step === 'company_login' && (
-          <form onSubmit={handleCompanyLogin} className="space-y-4">
-            <div>
-              <h1 className="text-xl font-bold text-slate-900 dark:text-white">Acceso Empresarial</h1>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Ingresa el correo Gmail corporativo y clave de tu sucursal.
-              </p>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                Correo Corporativo / Gmail
-              </label>
+            {renderActivitySelector(manActs, setManActs)}
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <input
-                type="email"
+                type="text"
                 required
-                value={compEmail}
-                onChange={(e) => setCompEmail(e.target.value)}
-                placeholder="correo@gmail.com"
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
+                minLength={2}
+                value={manAdminName}
+                onChange={(e) => setManAdminName(e.target.value)}
+                placeholder="Usuario Administrador *"
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+              />
+              <input
+                type="text"
+                value={manAdminTel}
+                onChange={(e) => setManAdminTel(e.target.value)}
+                placeholder="Teléfono (opcional)"
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+              />
+              <input
+                type="text"
+                value={manAdminFullname}
+                onChange={(e) => setManAdminFullname(e.target.value)}
+                placeholder="Nombre completo (opcional)"
+                className="min-h-[38px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs sm:col-span-2 dark:border-slate-700 dark:bg-slate-950"
               />
             </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                Clave de la Empresa
-              </label>
-              <input
-                type="password"
-                required
-                value={compPass}
-                onChange={(e) => setCompPass(e.target.value)}
-                placeholder="••••••••"
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
-              />
-            </div>
+
+            {renderFiscalSection(manShowFiscal, setManShowFiscal, manFiscal, setManFiscal)}
+
             <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
               <input
                 type="checkbox"
                 checked={rememberDevice}
                 onChange={(e) => setRememberDevice(e.target.checked)}
               />
-              <span>Recordar empresa en este equipo (después solo pedirá usuario y contraseña)</span>
+              <span>Recordar empresa en este equipo</span>
             </label>
+
             <button
               type="submit"
               disabled={submitting}
-              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60"
+              className="min-h-[44px] w-full rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
             >
-              <Building2 className="h-4 w-4" />
-              <span>{submitting ? 'Conectando...' : 'Conectar Sucursal'}</span>
-            </button>
-
-            <div className="relative flex items-center py-1">
-              <div className="grow border-t border-slate-200 dark:border-slate-800" />
-              <span className="mx-3 text-[11px] font-medium text-slate-400">o crea/entra con Google</span>
-              <div className="grow border-t border-slate-200 dark:border-slate-800" />
-            </div>
-            {renderGoogleButton('Continuar con Google (30 días gratis si eres nuevo)')}
-
-            <div className="flex flex-col gap-2 pt-2 text-center">
-              <button
-                type="button"
-                onClick={() => {
-                  setError('');
-                  setStep('register');
-                }}
-                className="min-h-[40px] text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
-              >
-                ¿Nueva Sucursal manual? Pruébalo Gratis 30 Días
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setError('');
-                  setStep('renew');
-                }}
-                className="min-h-[40px] text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
-              >
-                Renovar Licencia con Key
-              </button>
-            </div>
-          </form>
-        )}
-
-        {step === 'register' && (
-          <form onSubmit={handleRegisterCompany} className="space-y-3">
-            <div>
-              <h1 className="text-xl font-bold text-slate-900 dark:text-white">Nueva Empresa</h1>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                30 días de prueba gratuita. Configura la sucursal y tu administrador principal.
-              </p>
-            </div>
-            <div className="max-h-[48vh] space-y-2.5 overflow-y-auto pr-1">
-              <p className="pt-1 text-xs font-semibold text-blue-600 dark:text-blue-400">
-                Datos de la Empresa
-              </p>
-              <input
-                type="text"
-                required
-                placeholder="Nombre de la Empresa *"
-                value={regCompany}
-                onChange={(e) => setRegCompany(e.target.value)}
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
-              />
-              <input
-                type="email"
-                required
-                placeholder="Correo Corporativo / Gmail *"
-                value={regEmail}
-                onChange={(e) => setRegEmail(e.target.value)}
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
-              />
-              <input
-                type="password"
-                required
-                placeholder="Contraseña de la Empresa *"
-                value={regCompPass}
-                onChange={(e) => setRegCompPass(e.target.value)}
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
-              />
-
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
-                <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-200">
-                  Actividad / Renta Principal de la Empresa
-                </label>
-                <select
-                  value={regActividad}
-                  onChange={(e) => setRegActividad(e.target.value as RentActivityMode)}
-                  className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold dark:border-slate-700 dark:bg-slate-900"
-                >
-                  <option value="tienda">Solo Tienda (Punto de Venta e Inventario)</option>
-                  <option value="restaurante">Solo Restaurante (Meseros, Cocina y Caja)</option>
-                  <option value="ambas">Ambas Actividades (Pagos Distintos Tienda + Restaurante)</option>
-                </select>
-                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                  Si contratas ambas actividades se cobran por separado y podrás asignar usuarios exclusivos a Tienda o Restaurante.
-                </p>
-              </div>
-
-              <p className="pt-2 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                Administrador (Usuario 1)
-              </p>
-              <input
-                type="text"
-                required
-                placeholder="Nombre de Usuario *"
-                value={regAdminUser}
-                onChange={(e) => setRegAdminUser(e.target.value)}
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
-              />
-              <input
-                type="password"
-                required
-                placeholder="Contraseña de Usuario *"
-                value={regAdminPass}
-                onChange={(e) => setRegAdminPass(e.target.value)}
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
-              />
-              <input
-                type="text"
-                placeholder="Nombre Completo"
-                value={regAdminFull}
-                onChange={(e) => setRegAdminFull(e.target.value)}
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
-              />
-              <input
-                type="email"
-                placeholder="Gmail Personal (para acceso rápido)"
-                value={regAdminEmail}
-                onChange={(e) => setRegAdminEmail(e.target.value)}
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
-              />
-              <input
-                type="text"
-                placeholder="Teléfono"
-                value={regAdminTel}
-                onChange={(e) => setRegAdminTel(e.target.value)}
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
-              />
-              <input
-                type="text"
-                placeholder="Dirección"
-                value={regAdminDir}
-                onChange={(e) => setRegAdminDir(e.target.value)}
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
-              />
-              <p className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-[11px] leading-relaxed text-slate-500 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-                Los datos capturados son de uso exclusivo para la operación de este sistema ERP dentro de tu empresa.
-              </p>
-            </div>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="min-h-[44px] w-full rounded-xl bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-700 disabled:opacity-60"
-            >
-              {submitting ? 'Creando...' : 'Aceptar y Crear Empresa'}
+              {submitting ? 'Creando cuenta...' : 'Crear Cuenta y Activar 30 Días'}
             </button>
             <button
               type="button"
-              onClick={() => setStep('company_login')}
-              className="min-h-[44px] w-full rounded-xl border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              onClick={() => {
+                setError('');
+                setStep('google_entry');
+              }}
+              className="min-h-[38px] w-full rounded-xl border border-slate-200 text-xs font-medium text-slate-600 dark:border-slate-700 dark:text-slate-300"
             >
-              Volver
+              Volver a Iniciar Sesión
+            </button>
+          </form>
+        )}
+
+        {step === 'company_login' && (
+          <form onSubmit={handleCompanyLogin} className="space-y-4">
+            <div>
+              <h1 className="text-lg font-bold text-slate-900 dark:text-white">
+                Conectar Empresa Manual
+              </h1>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Ingresa el correo y contraseña de tu empresa para acceder a turnos de empleados.
+              </p>
+            </div>
+            <input
+              type="email"
+              required
+              value={compLoginEmail}
+              onChange={(e) => setCompLoginEmail(e.target.value)}
+              placeholder="Correo de empresa"
+              className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm dark:border-slate-700 dark:bg-slate-950"
+            />
+            <input
+              type="password"
+              required
+              value={compLoginPass}
+              onChange={(e) => setCompLoginPass(e.target.value)}
+              placeholder="Contraseña de empresa"
+              className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm dark:border-slate-700 dark:bg-slate-950"
+            />
+            <button
+              type="submit"
+              disabled={submitting}
+              className="min-h-[44px] w-full rounded-xl bg-blue-600 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+            >
+              {submitting ? 'Verificando...' : 'Conectar Empresa'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setError('');
+                setStep('google_entry');
+              }}
+              className="min-h-[40px] w-full rounded-xl border border-slate-200 text-xs font-medium text-slate-600 dark:border-slate-700 dark:text-slate-300"
+            >
+              Volver a Iniciar Sesión con Google
+            </button>
+          </form>
+        )}
+
+        {step === 'google_company_setup' && (
+          <form onSubmit={handleCompleteGoogleSetup} className="space-y-3.5">
+            <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300">
+              <Sparkles className="mt-0.5 h-4 w-4 shrink-0" />
+              <div>
+                <div className="font-bold">Cuenta nueva · Activa 30 días gratis</div>
+                <div className="mt-0.5 font-mono text-[11px] opacity-90">{setupGoogleEmail}</div>
+              </div>
+            </div>
+
+            <div>
+              <h1 className="text-lg font-bold text-slate-900 dark:text-white">
+                Datos de tu Empresa
+              </h1>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                Completa los datos para crear tu primer usuario administrador y activar los 30 días de prueba.
+              </p>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                Nombre de la Empresa *
+              </label>
+              <input
+                type="text"
+                required
+                minLength={2}
+                value={setupCompanyName}
+                onChange={(e) => setSetupCompanyName(e.target.value)}
+                placeholder="Ej. Mi Negocio, Gimnasio o Sucursal Centro"
+                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+
+            {renderActivitySelector(setupActs, setSetupActs)}
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                Usuario Principal (Administrador) *
+              </label>
+              <input
+                type="text"
+                required
+                minLength={2}
+                value={setupUsername}
+                onChange={(e) => setSetupUsername(e.target.value)}
+                placeholder="Ej. Admin"
+                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                Contraseña Principal *
+              </label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={setupPassword}
+                onChange={(e) => setSetupPassword(e.target.value)}
+                placeholder="Mínimo 6 caracteres"
+                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+
+            {renderFiscalSection(setupShowFiscal, setSetupShowFiscal, setupFiscal, setSetupFiscal)}
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={rememberDevice}
+                onChange={(e) => setRememberDevice(e.target.checked)}
+              />
+              <span>Recordar empresa en este equipo para turnos de empleados</span>
+            </label>
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="min-h-[44px] w-full rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
+            >
+              {submitting ? 'Activando empresa...' : 'Crear Empresa y Activar 30 Días'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setError('');
+                setSetupToken('');
+                setStep('google_entry');
+              }}
+              className="min-h-[40px] w-full rounded-xl border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              Usar otra cuenta de Google
             </button>
           </form>
         )}
@@ -779,10 +1028,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
             </button>
             <button
               type="button"
-              onClick={() => setStep('company_login')}
+              onClick={() => {
+                setError('');
+                setStep('google_entry');
+              }}
               className="min-h-[44px] w-full rounded-xl border border-slate-200 text-sm font-medium text-slate-700 dark:border-slate-700 dark:text-slate-300"
             >
-              Volver
+              Volver a Iniciar Sesión con Google
             </button>
           </form>
         )}
@@ -795,7 +1047,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                 <div>
                   <div className="font-bold">¡Prueba gratuita de 30 días activada!</div>
                   <div className="mt-0.5 opacity-90">
-                    Crea tu primer usuario administrador para comenzar. Luego podrás añadir más empleados e emails desde Administración.
+                    Crea tu primer usuario administrador para comenzar.
                   </div>
                 </div>
               </div>
@@ -819,25 +1071,25 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
             <input
               type="password"
               required
+              minLength={6}
               placeholder="Contraseña"
               value={firstAdminPass}
               onChange={(e) => setFirstAdminPass(e.target.value)}
               className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm dark:border-slate-700 dark:bg-slate-950"
             />
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-              <input
-                type="checkbox"
-                checked={rememberDevice}
-                onChange={(e) => setRememberDevice(e.target.checked)}
-              />
-              <span>Recordar empresa en este equipo para futuros turnos</span>
-            </label>
             <button
               type="submit"
               disabled={submitting}
               className="min-h-[44px] w-full rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700"
             >
               Crear Administrador
+            </button>
+            <button
+              type="button"
+              onClick={handleDisconnectCompany}
+              className="min-h-[40px] w-full rounded-xl border border-slate-200 text-xs font-medium text-slate-600 dark:border-slate-700 dark:text-slate-300"
+            >
+              Volver a Iniciar Sesión con Google
             </button>
           </form>
         )}
@@ -857,7 +1109,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
-                Usuario o Gmail de Empleado
+                Usuario o Gmail de Empleado / Socio
               </label>
               <input
                 type="text"
@@ -892,7 +1144,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                   else clearRememberedCompany();
                 }}
               />
-              <span>Recordar sucursal en este equipo (solo usuario y contraseña)</span>
+              <span>Recordar sucursal en este equipo</span>
             </label>
             <button
               type="submit"
@@ -902,16 +1154,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
               <UserCheck className="h-4 w-4" />
               <span>{submitting ? 'Verificando...' : 'Iniciar Sesión'}</span>
             </button>
-            {renderGoogleButton('Entrar con Google (Gmail)')}
+            {renderGoogleButton('Iniciar Sesión con Google')}
             <button
               type="button"
               onClick={handleDisconnectCompany}
               className="min-h-[44px] w-full rounded-xl border border-red-200 text-xs font-semibold text-red-600 hover:bg-red-50 dark:border-red-900/40 dark:text-red-400 dark:hover:bg-red-950/30"
             >
-              Cambiar u Olvidar Empresa en este Equipo
+              Cambiar de Empresa / Volver a Google
             </button>
           </form>
         )}
+
         {/* REAL-TIME SERVER SYNC CONFIG FOR PC EXE & ANDROID */}
         <div className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800">
           <button

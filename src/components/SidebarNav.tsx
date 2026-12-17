@@ -6,6 +6,7 @@ import {
   Calendar,
   Cloud,
   Coffee,
+  Dumbbell,
   FolderOpen,
   Headset,
   LayoutDashboard,
@@ -113,7 +114,21 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     inventario_compras: false,
   };
 
+  const isGymCompany = Boolean(cMods.gimnasio || company.renta?.gimnasio?.activa);
+
+  const isPureGymMember = Boolean(
+    isGymCompany &&
+      !isAdmin &&
+      uMods.gimnasio_cliente &&
+      !uMods.gimnasio_coach &&
+      !uMods.ventas &&
+      !uMods.inventario_compras &&
+      !uMods.restaurante_meseros &&
+      !uMods.restaurante_cocina
+  );
+
   const hasPosAccess =
+    !isPureGymMember &&
     cMods.punto_venta &&
     (isAdmin ||
       user.role === 'usuario/ventas' ||
@@ -122,6 +137,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       uMods.inventario_compras);
 
   const hasRestAccess =
+    !isPureGymMember &&
     cMods.restaurante &&
     (isAdmin ||
       uMods.restaurante ||
@@ -129,14 +145,29 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       uMods.restaurante_cocina ||
       uMods.restaurante_caja);
 
+  const hasGymAccess =
+    isGymCompany &&
+    (isAdmin ||
+      Boolean(uMods.gimnasio) ||
+      Boolean(uMods.gimnasio_coach) ||
+      Boolean(uMods.gimnasio_cliente));
+
   const rawNavItems: NavItemDef[] = [
     {
       key: 'inicio',
       label: 'Dashboard Operativo',
       shortLabel: 'Inicio',
       icon: LayoutDashboard,
-      visible: true,
+      visible: !isPureGymMember,
       pcColorClass: 'text-slate-400',
+    },
+    {
+      key: 'gimnasio',
+      label: isPureGymMember ? 'Mi Gimnasio y Rutinas' : 'Gimnasio & Socios',
+      shortLabel: 'Gimnasio',
+      icon: Dumbbell,
+      visible: hasGymAccess,
+      pcColorClass: 'text-cyan-400',
     },
     {
       key: 'usuario',
@@ -151,7 +182,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
       label: 'Almacén Archivos',
       shortLabel: 'Archivos',
       icon: FolderOpen,
-      visible: cMods.archivos && (uMods.archivos || isAdmin),
+      visible: !isPureGymMember && cMods.archivos && (uMods.archivos || isAdmin),
       pcColorClass: 'text-orange-400',
     },
     {
@@ -591,7 +622,15 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
 
           {/* .nav-scroll */}
           <nav className="flex-1 space-y-1 overflow-y-auto py-3">
-            {renderDesktopNavBtn('inicio', 'Dashboard Operativo', LayoutDashboard, 'text-slate-500 dark:text-slate-300')}
+            {!isPureGymMember &&
+              renderDesktopNavBtn('inicio', 'Dashboard Operativo', LayoutDashboard, 'text-slate-500 dark:text-slate-300')}
+            {hasGymAccess &&
+              renderDesktopNavBtn(
+                'gimnasio',
+                isPureGymMember ? 'Mi Gimnasio y Rutinas' : 'Gimnasio & Socios',
+                Dumbbell,
+                'text-cyan-500 dark:text-cyan-400'
+              )}
             {renderDesktopNavBtn('usuario', 'Mi Panel Usuario', UserCircle, 'text-amber-500 dark:text-yellow-400')}
 
             <button
@@ -609,7 +648,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
             <div className="my-2 border-b border-slate-200 dark:border-white/10" />
 
             {navItems
-              .filter((i) => !['inicio', 'usuario', 'contabilidad', 'admin'].includes(i.key))
+              .filter((i) => !['inicio', 'gimnasio', 'usuario', 'contabilidad', 'admin'].includes(i.key))
               .map((item) => renderDesktopNavBtn(item.key, item.label, item.icon, item.pcColorClass))}
 
             {isAdmin && (cMods.contabilidad || cMods.configuracion) && (

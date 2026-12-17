@@ -22,7 +22,7 @@ import {
   DEFAULT_NOTIF_DURATION_SEC,
   installAudioUnlockListener,
 } from './lib/soundCatalog';
-import { useOnlineStatus } from './lib/usePWAInstall';
+import { useOnlineStatus, usePWAInstall } from './lib/usePWAInstall';
 import { CalculatorModal } from './components/CalculatorModal';
 import { ChatPanel } from './components/ChatPanel';
 import { HelpdeskModal } from './components/HelpdeskModal';
@@ -34,6 +34,7 @@ import { AdminModule } from './modules/AdminModule';
 import { CalendarModule } from './modules/CalendarModule';
 import { DashboardModule } from './modules/DashboardModule';
 import { FilesModule } from './modules/FilesModule';
+import { GimnasioModule } from './modules/GimnasioModule';
 import { PosModule } from './modules/PosModule';
 import { RestaurantModule } from './modules/RestaurantModule';
 import { UserPanelModule } from './modules/UserPanelModule';
@@ -59,6 +60,7 @@ interface ToastItem {
 
 export default function App() {
   const isOnline = useOnlineStatus();
+  const { isInstallable, install } = usePWAInstall();
   const [token, setToken] = useState<string | null>(() => getAuthToken());
   const [state, setState] = useState<BootstrapData | null>(null);
   const [loadingBoot, setLoadingBoot] = useState(false);
@@ -155,6 +157,12 @@ export default function App() {
           !uMods.restaurante_caja))
     ) {
       setActiveModule('inicio');
+    } else if (
+      activeModule === 'gimnasio' &&
+      ((!cMods.gimnasio && !state.company.renta?.gimnasio?.activa) ||
+        (!isAdmin && !uMods.gimnasio && !uMods.gimnasio_coach && !uMods.gimnasio_cliente))
+    ) {
+      setActiveModule('inicio');
     }
   }, [state, activeModule]);
 
@@ -177,6 +185,15 @@ export default function App() {
       lastCompanyIdRef.current = boot.company.id;
       setPendingOfflineCount(getOfflineQueue(boot.company.id).length);
       setState(boot);
+      const isPureGymMember =
+        Boolean(boot.company.modulos?.gimnasio || boot.company.renta?.gimnasio?.activa) &&
+        boot.me.role !== 'admin' &&
+        boot.me.role !== 'creador' &&
+        Boolean(boot.me.modulos?.gimnasio_cliente) &&
+        !boot.me.modulos?.gimnasio_coach;
+      if (isPureGymMember) {
+        setActiveModule((curr) => (curr === 'inicio' ? 'gimnasio' : curr));
+      }
       void ensureAndroidNotificationChannels();
     } catch (err) {
       let cached: BootstrapData | null = null;
@@ -371,6 +388,21 @@ export default function App() {
                 return { ...prev, sys: payload as BootstrapData['sys'] };
               case 'actualizar_helpdesk':
                 return { ...prev, helpdesk: payload as BootstrapData['helpdesk'] };
+              case 'actualizar_gym': {
+                const g = payload as {
+                  members?: BootstrapData['gymMembers'];
+                  promos?: BootstrapData['gymPromos'];
+                  routines?: BootstrapData['gymRoutines'];
+                  visits?: BootstrapData['gymVisits'];
+                };
+                return {
+                  ...prev,
+                  gymMembers: g.members ?? prev.gymMembers,
+                  gymPromos: g.promos ?? prev.gymPromos,
+                  gymRoutines: g.routines ?? prev.gymRoutines,
+                  gymVisits: g.visits ?? prev.gymVisits,
+                };
+              }
               case 'recibir_mensaje_chat': {
                 const msg = payload as ChatMessage;
                 setIncomingChatMsgs((curr) => [...curr.slice(-40), msg]);
@@ -728,10 +760,14 @@ export default function App() {
         {activeModule === 'usuario' && (
           <UserPanelModule
             username={me.nombre}
+            correo={me.correo}
             role={me.role}
             alertas={state.alertas}
             cuentasEmp={state.cuentasEmp}
             breaks={state.breaks}
+            onEmailLinked={(updatedUser) =>
+              setState((prev) => (prev ? { ...prev, me: updatedUser } : prev))
+            }
             notify={notify}
           />
         )}
@@ -785,6 +821,29 @@ export default function App() {
             pedidos={state.pedidosRestaurante}
             menuDia={state.menuDia}
             notify={notify}
+          />
+        )}
+
+        {activeModule === 'gimnasio' && (
+          <GimnasioModule
+            me={me}
+            company={company}
+            sys={sys}
+            usuarios={state.usuarios}
+            members={state.gymMembers || []}
+            promos={state.gymPromos || []}
+            routines={state.gymRoutines || []}
+            visits={state.gymVisits || []}
+            onRefresh={() => void loadBootstrap()}
+            onNotify={(msg, kind) =>
+              notify(kind === 'error' ? 'Gimnasio · Aviso' : 'Gimnasio', msg)
+            }
+            onOpenCoachChat={(targetUser) => {
+              setActiveChat(targetUser);
+              setChatOpen(true);
+            }}
+            onInstallPwa={() => void install()}
+            canInstallPwa={isInstallable}
           />
         )}
 

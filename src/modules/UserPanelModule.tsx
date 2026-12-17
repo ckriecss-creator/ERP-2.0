@@ -1,29 +1,35 @@
 import React, { useState } from 'react';
-import { Coffee, Play, Search, Wallet } from 'lucide-react';
+import { Coffee, Link2, Mail, Play, Search, Wallet } from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import type { AccountLedgerEntry, AlertItem, BreakStatus, UserRole } from '../types/erp';
+import { googleSignIn } from '../lib/googleAuth';
+import type { AccountLedgerEntry, AlertItem, BreakStatus, PublicUser, UserRole } from '../types/erp';
 
 interface UserPanelModuleProps {
   username: string;
+  correo?: string;
   role: UserRole;
   alertas: AlertItem[];
   cuentasEmp: AccountLedgerEntry[];
   breaks: Record<string, BreakStatus>;
+  onEmailLinked?: (user: PublicUser) => void;
   notify: (title: string, msg: string) => void;
 }
 
 export const UserPanelModule: React.FC<UserPanelModuleProps> = ({
   username,
+  correo,
   role,
   alertas,
   cuentasEmp,
   breaks,
+  onEmailLinked,
   notify,
 }) => {
   const isAdmin = role === 'admin' || role === 'creador';
   const [filterTab, setFilterTab] = useState<'pendientes' | 'finalizadas'>('pendientes');
   const [search, setSearch] = useState('');
   const [breakReason, setBreakReason] = useState('Salida a Comer');
+  const [linkingGmail, setLinkingGmail] = useState(false);
 
   const myBreak = breaks[username];
 
@@ -65,6 +71,23 @@ export const UserPanelModule: React.FC<UserPanelModuleProps> = ({
       notify('Regreso Registrado', 'Labores reanudadas.');
     } catch (err) {
       notify('Error', (err as Error).message);
+    }
+  };
+
+  const handleLinkGmail = async () => {
+    setLinkingGmail(true);
+    try {
+      const { accessToken } = await googleSignIn();
+      const res = await apiRequest<{ ok: boolean; user: PublicUser }>('/api/auth/link-my-google', {
+        method: 'POST',
+        body: JSON.stringify({ googleAccessToken: accessToken }),
+      });
+      if (onEmailLinked && res.user) onEmailLinked(res.user);
+      notify('Gmail Vinculado', `Tu cuenta quedó vinculada a ${res.user?.correo}`);
+    } catch (err) {
+      notify('Error al vincular', (err as Error).message);
+    } finally {
+      setLinkingGmail(false);
     }
   };
 
@@ -182,6 +205,33 @@ export const UserPanelModule: React.FC<UserPanelModuleProps> = ({
 
       {/* RIGHT: BREAK CONTROL & ADMIN MONITOR */}
       <div className="space-y-6 lg:col-span-5">
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <h2 className="mb-2 flex items-center gap-2 text-base font-bold text-slate-900 dark:text-white">
+            <Mail className="h-4 w-4 text-blue-500" />
+            <span>Vinculación con Cuenta de Google</span>
+          </h2>
+          <p className="mb-3 text-xs text-slate-500 dark:text-slate-400">
+            {correo
+              ? `Cuenta vinculada: ${correo}. Puedes iniciar sesión con Google o con este correo.`
+              : 'Conecta tu cuenta de Google para entrar con un clic la próxima vez.'}
+          </p>
+          <button
+            type="button"
+            disabled={linkingGmail}
+            onClick={() => void handleLinkGmail()}
+            className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-blue-600 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+          >
+            <Link2 className="h-4 w-4" />
+            <span>
+              {linkingGmail
+                ? 'Vinculando con Google...'
+                : correo
+                ? 'Vincular / Cambiar Cuenta de Google'
+                : 'Vincular Cuenta de Google'}
+            </span>
+          </button>
+        </section>
+
         <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
           <h2 className="mb-3 flex items-center gap-2 text-base font-bold text-slate-900 dark:text-white">
             <Coffee className="h-4 w-4 text-amber-600" />

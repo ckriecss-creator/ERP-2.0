@@ -6,6 +6,7 @@ import {
   CalendarClock,
   CheckCircle2,
   Copy,
+  Dumbbell,
   Edit3,
   KeyRound,
   Mail,
@@ -59,6 +60,7 @@ const DEFAULT_MODS: ModulePermissions = {
   archivos: true,
   punto_venta: true,
   restaurante: true,
+  gimnasio: false,
   contabilidad: false,
   configuracion: false,
   ventas: true,
@@ -66,6 +68,8 @@ const DEFAULT_MODS: ModulePermissions = {
   restaurante_meseros: true,
   restaurante_cocina: false,
   restaurante_caja: true,
+  gimnasio_coach: false,
+  gimnasio_cliente: false,
 };
 
 export const AdminModule: React.FC<AdminModuleProps> = ({
@@ -79,13 +83,23 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
 }) => {
   const isMasterCreator = company.id === 'master' && user.role === 'creador';
   const isCkriecsSuperAdmin =
-    isMasterCreator && user.correo?.trim().toLowerCase() === 'ckriecss@gmail.com';
+    isMasterCreator &&
+    ['ckriecss@gmail.com', 'ckriecs@gmail.com'].includes(user.correo?.trim().toLowerCase() || '');
 
   const allowPos = Boolean(company.modulos?.punto_venta);
   const allowRest = Boolean(company.modulos?.restaurante);
+  const allowGym = Boolean(company.modulos?.gimnasio || company.renta?.gimnasio?.activa);
   const companyRentMode: RentActivityMode =
     company.renta?.modo ||
-    (allowPos && allowRest ? 'ambas' : allowRest ? 'restaurante' : 'tienda');
+    (allowPos && allowRest && allowGym
+      ? 'personalizada'
+      : allowPos && allowRest
+      ? 'ambas'
+      : allowGym && !allowPos && !allowRest
+      ? 'gimnasio'
+      : allowRest
+      ? 'restaurante'
+      : 'tienda');
 
   // Users CRUD
   const [usersList, setUsersList] = useState<PublicUser[]>([]);
@@ -105,6 +119,9 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
     restaurante_meseros: allowRest,
     restaurante_cocina: false,
     restaurante_caja: allowRest,
+    gimnasio: allowGym,
+    gimnasio_coach: allowGym,
+    gimnasio_cliente: false,
   }));
 
   // Notification Duration & 20-Sound Catalog Configuration
@@ -154,10 +171,14 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
   const [compTiendaPagado, setCompTiendaPagado] = useState(true);
   const [compRestMonto, setCompRestMonto] = useState('499');
   const [compRestPagado, setCompRestPagado] = useState(true);
+  const [compGymActiva, setCompGymActiva] = useState(false);
+  const [compGymMonto, setCompGymMonto] = useState('499');
+  const [compGymPagado, setCompGymPagado] = useState(true);
   const [compMods, setCompMods] = useState<ModulePermissions>({
     archivos: true,
     punto_venta: true,
     restaurante: true,
+    gimnasio: false,
     contabilidad: true,
     configuracion: true,
   });
@@ -199,6 +220,9 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
       restaurante_meseros: allowRest,
       restaurante_cocina: false,
       restaurante_caja: allowRest,
+      gimnasio: allowGym,
+      gimnasio_coach: allowGym,
+      gimnasio_cliente: false,
     });
   };
 
@@ -309,22 +333,36 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
     tPagado: boolean,
     rMonto: number,
     rPagado: boolean,
-    vencimiento: string
-  ): CompanyRentConfig => ({
-    modo,
-    tienda: {
-      activa: modo === 'tienda' || modo === 'ambas',
-      monto: modo === 'tienda' || modo === 'ambas' ? tMonto : 0,
-      pagado: modo === 'tienda' || modo === 'ambas' ? tPagado : false,
-      vencimiento,
-    },
-    restaurante: {
-      activa: modo === 'restaurante' || modo === 'ambas',
-      monto: modo === 'restaurante' || modo === 'ambas' ? rMonto : 0,
-      pagado: modo === 'restaurante' || modo === 'ambas' ? rPagado : false,
-      vencimiento,
-    },
-  });
+    vencimiento: string,
+    gActiva = false,
+    gMonto = 499,
+    gPagado = true
+  ): CompanyRentConfig => {
+    const tiendaAct = modo === 'tienda' || modo === 'ambas' || (modo === 'personalizada' && compMods.punto_venta);
+    const restAct = modo === 'restaurante' || modo === 'ambas' || (modo === 'personalizada' && compMods.restaurante);
+    const gymAct = modo === 'gimnasio' || gActiva;
+    return {
+      modo: gymAct && (tiendaAct || restAct) ? 'personalizada' : modo,
+      tienda: {
+        activa: tiendaAct,
+        monto: tiendaAct ? tMonto : 0,
+        pagado: tiendaAct ? tPagado : false,
+        vencimiento,
+      },
+      restaurante: {
+        activa: restAct,
+        monto: restAct ? rMonto : 0,
+        pagado: restAct ? rPagado : false,
+        vencimiento,
+      },
+      gimnasio: {
+        activa: gymAct,
+        monto: gymAct ? gMonto : 0,
+        pagado: gymAct ? gPagado : false,
+        vencimiento,
+      },
+    };
+  };
 
   const saveMasterCompany = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -335,7 +373,10 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
         compTiendaPagado,
         Number(compRestMonto || 0),
         compRestPagado,
-        compExpiry
+        compExpiry,
+        compGymActiva || compRentMode === 'gimnasio',
+        Number(compGymMonto || 0),
+        compGymPagado
       );
       const updated = await apiRequest<PublicCompany[]>('/api/master/companies', {
         method: 'POST',
@@ -352,6 +393,8 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
             ...compMods,
             punto_venta: renta.tienda.activa,
             restaurante: renta.restaurante.activa,
+            gimnasio: Boolean(renta.gimnasio?.activa),
+            gimnasio_coach: Boolean(renta.gimnasio?.activa),
           },
         }),
       });
@@ -559,7 +602,11 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                   </span>
                   <div className="text-[11px] font-medium text-blue-600 dark:text-blue-400">
                     {companyRentMode === 'ambas'
-                      ? 'Ambas Actividades Activas (Tienda POS + Restaurante con áreas separadas)'
+                      ? 'Ambas Actividades Activas (Tienda POS + Restaurante)'
+                      : companyRentMode === 'gimnasio'
+                      ? 'Solo Gimnasio Rentado (Socios, Rutinas, Coach y APK)'
+                      : companyRentMode === 'personalizada'
+                      ? 'Múltiples Actividades Activas (Tienda / Rest. / Gimnasio)'
                       : companyRentMode === 'restaurante'
                       ? 'Solo Restaurante Rentado (Meseros, Cocina y Caja Restaurante)'
                       : 'Solo Tienda Rentada (Punto de Venta e Inventario)'}
@@ -578,6 +625,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                           archivos: true,
                           punto_venta: true,
                           restaurante: false,
+                          gimnasio: false,
                           contabilidad: false,
                           configuracion: false,
                           ventas: true,
@@ -585,6 +633,8 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                           restaurante_meseros: false,
                           restaurante_cocina: false,
                           restaurante_caja: false,
+                          gimnasio_coach: false,
+                          gimnasio_cliente: false,
                         });
                       }}
                       className="rounded-lg border border-blue-500/40 bg-blue-500/10 px-2 py-1 text-[11px] font-semibold text-blue-600 hover:bg-blue-500/20 dark:text-blue-400"
@@ -599,6 +649,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                           archivos: true,
                           punto_venta: true,
                           restaurante: false,
+                          gimnasio: false,
                           contabilidad: false,
                           configuracion: false,
                           ventas: false,
@@ -606,6 +657,8 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                           restaurante_meseros: false,
                           restaurante_cocina: false,
                           restaurante_caja: false,
+                          gimnasio_coach: false,
+                          gimnasio_cliente: false,
                         });
                       }}
                       className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
@@ -625,6 +678,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                           archivos: false,
                           punto_venta: false,
                           restaurante: true,
+                          gimnasio: false,
                           contabilidad: false,
                           configuracion: false,
                           ventas: false,
@@ -632,6 +686,8 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                           restaurante_meseros: true,
                           restaurante_cocina: false,
                           restaurante_caja: true,
+                          gimnasio_coach: false,
+                          gimnasio_cliente: false,
                         });
                       }}
                       className="rounded-lg border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] font-semibold text-red-600 hover:bg-red-500/20 dark:text-red-400"
@@ -646,6 +702,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                           archivos: false,
                           punto_venta: false,
                           restaurante: true,
+                          gimnasio: false,
                           contabilidad: false,
                           configuracion: false,
                           ventas: false,
@@ -653,11 +710,66 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                           restaurante_meseros: false,
                           restaurante_cocina: true,
                           restaurante_caja: false,
+                          gimnasio_coach: false,
+                          gimnasio_cliente: false,
                         });
                       }}
                       className="rounded-lg border border-orange-500/40 bg-orange-500/10 px-2 py-1 text-[11px] font-semibold text-orange-600 hover:bg-orange-500/20 dark:text-orange-400"
                     >
                       Restaurante: Cocina
+                    </button>
+                  </>
+                )}
+
+                {allowGym && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setURole('user');
+                        setUMods({
+                          archivos: true,
+                          punto_venta: false,
+                          restaurante: false,
+                          gimnasio: true,
+                          contabilidad: false,
+                          configuracion: false,
+                          ventas: false,
+                          inventario_compras: false,
+                          restaurante_meseros: false,
+                          restaurante_cocina: false,
+                          restaurante_caja: false,
+                          gimnasio_coach: true,
+                          gimnasio_cliente: false,
+                        });
+                      }}
+                      className="rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2 py-1 text-[11px] font-semibold text-cyan-600 hover:bg-cyan-500/20 dark:text-cyan-400"
+                    >
+                      Gimnasio: Coach
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setURole('user');
+                        setUMods({
+                          archivos: false,
+                          punto_venta: false,
+                          restaurante: false,
+                          gimnasio: true,
+                          contabilidad: false,
+                          configuracion: false,
+                          ventas: false,
+                          inventario_compras: false,
+                          restaurante_meseros: false,
+                          restaurante_cocina: false,
+                          restaurante_caja: false,
+                          gimnasio_coach: false,
+                          gimnasio_cliente: true,
+                        });
+                      }}
+                      className="rounded-lg border border-teal-500/40 bg-teal-500/10 px-2 py-1 text-[11px] font-semibold text-teal-600 hover:bg-teal-500/20 dark:text-teal-400"
+                    >
+                      Gimnasio: Socio (APK)
                     </button>
                   </>
                 )}
@@ -670,6 +782,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                       archivos: true,
                       punto_venta: allowPos,
                       restaurante: allowRest,
+                      gimnasio: allowGym,
                       contabilidad: true,
                       configuracion: true,
                       ventas: allowPos,
@@ -677,6 +790,8 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                       restaurante_meseros: allowRest,
                       restaurante_cocina: allowRest,
                       restaurante_caja: allowRest,
+                      gimnasio_coach: allowGym,
+                      gimnasio_cliente: false,
                     });
                   }}
                   className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
@@ -775,6 +890,41 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                   </>
                 )}
 
+                {allowGym && (
+                  <>
+                    <label className="flex min-h-[32px] items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(uMods.gimnasio_coach)}
+                        onChange={(e) =>
+                          setUMods((p) => ({
+                            ...p,
+                            gimnasio_coach: e.target.checked,
+                            gimnasio_cliente: e.target.checked ? false : p.gimnasio_cliente,
+                            gimnasio: e.target.checked || Boolean(p.gimnasio_cliente),
+                          }))
+                        }
+                      />
+                      <span>Gimnasio: Coach / Staff</span>
+                    </label>
+                    <label className="flex min-h-[32px] items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(uMods.gimnasio_cliente)}
+                        onChange={(e) =>
+                          setUMods((p) => ({
+                            ...p,
+                            gimnasio_cliente: e.target.checked,
+                            gimnasio_coach: e.target.checked ? false : p.gimnasio_coach,
+                            gimnasio: e.target.checked || Boolean(p.gimnasio_coach),
+                          }))
+                        }
+                      />
+                      <span>Gimnasio: Socio (APK)</span>
+                    </label>
+                  </>
+                )}
+
                 <label className="flex min-h-[32px] items-center gap-2">
                   <input
                     type="checkbox"
@@ -854,6 +1004,12 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                         )}
                         {allowRest && u.modulos?.restaurante_cocina && (
                           <span className="text-orange-600 dark:text-orange-400">Cocina</span>
+                        )}
+                        {allowGym && u.modulos?.gimnasio_coach && (
+                          <span className="text-cyan-600 dark:text-cyan-400">Coach Gym</span>
+                        )}
+                        {allowGym && u.modulos?.gimnasio_cliente && (
+                          <span className="text-teal-600 dark:text-teal-400">Socio Gym APK</span>
                         )}
                       </>
                     )}
@@ -998,11 +1154,23 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
               <strong>
                 {companyRentMode === 'ambas'
                   ? 'Tienda + Restaurante (Pagos Distintos)'
+                  : companyRentMode === 'gimnasio'
+                  ? 'Solo Gimnasio'
+                  : companyRentMode === 'personalizada'
+                  ? 'Múltiples Actividades (Pagos Distintos)'
                   : companyRentMode === 'restaurante'
                   ? 'Solo Restaurante'
                   : 'Solo Tienda (POS)'}
               </strong>
             </div>
+            {company.fiscal && (company.fiscal.rfc || company.fiscal.razonSocial) && (
+              <div className="rounded-lg border border-slate-200 bg-white p-2 text-[11px] dark:border-slate-800 dark:bg-slate-900">
+                <div className="font-bold text-slate-700 dark:text-slate-200">Datos Fiscales</div>
+                {company.fiscal.razonSocial && <div>Razón Social: {company.fiscal.razonSocial}</div>}
+                {company.fiscal.rfc && <div className="font-mono">RFC: {company.fiscal.rfc}</div>}
+                {company.fiscal.regimenFiscal && <div>Régimen: {company.fiscal.regimenFiscal}</div>}
+              </div>
+            )}
             {company.renta && (
               <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
                 {company.renta.tienda?.activa && (
@@ -1018,6 +1186,14 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                     <div className="font-bold text-red-600 dark:text-red-400">Renta Restaurante</div>
                     <div className="font-mono tabular-nums">
                       ${company.renta.restaurante.monto} · {company.renta.restaurante.pagado ? 'Pagado' : 'Pendiente'}
+                    </div>
+                  </div>
+                )}
+                {company.renta.gimnasio?.activa && (
+                  <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/5 p-2">
+                    <div className="font-bold text-cyan-600 dark:text-cyan-400">Renta Gimnasio</div>
+                    <div className="font-mono tabular-nums">
+                      ${company.renta.gimnasio.monto} · {company.renta.gimnasio.pagado ? 'Pagado' : 'Pendiente'}
                     </div>
                   </div>
                 )}
@@ -1289,12 +1465,13 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                   <div className="mb-2 font-semibold text-slate-700 dark:text-slate-200">
                     Actividad Rentada y Pagos Distintos por Área
                   </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                     {(
                       [
-                        ['tienda', 'Solo Tienda (POS)'],
+                        ['tienda', 'Solo Tienda'],
                         ['restaurante', 'Solo Restaurante'],
-                        ['ambas', 'Ambas (Pagos Distintos)'],
+                        ['gimnasio', 'Solo Gimnasio'],
+                        ['ambas', 'Tienda + Rest.'],
                       ] as const
                     ).map(([m, lbl]) => (
                       <button
@@ -1302,14 +1479,16 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                         type="button"
                         onClick={() => {
                           setCompRentMode(m);
+                          setCompGymActiva(m === 'gimnasio');
                           setCompMods((p) => ({
                             ...p,
                             punto_venta: m === 'tienda' || m === 'ambas',
                             restaurante: m === 'restaurante' || m === 'ambas',
+                            gimnasio: m === 'gimnasio',
                           }));
                         }}
                         className={`min-h-[36px] rounded-lg border px-2.5 text-xs font-semibold transition-colors ${
-                          compRentMode === m
+                          compRentMode === m && !(m !== 'gimnasio' && compGymActiva)
                             ? 'border-blue-600 bg-blue-600 text-white'
                             : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
                         }`}
@@ -1318,8 +1497,20 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                       </button>
                     ))}
                   </div>
+                  <label className="mt-2 inline-flex items-center gap-2 text-xs font-semibold text-cyan-600 dark:text-cyan-400">
+                    <input
+                      type="checkbox"
+                      checked={compGymActiva || compRentMode === 'gimnasio'}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setCompGymActiva(checked);
+                        setCompMods((p) => ({ ...p, gimnasio: checked }));
+                      }}
+                    />
+                    <span>Habilitar también módulo Gimnasio (con APK Android para socios)</span>
+                  </label>
                   <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {(compRentMode === 'tienda' || compRentMode === 'ambas') && (
+                    {(compRentMode === 'tienda' || compRentMode === 'ambas' || compMods.punto_venta) && (
                       <div className="flex items-center gap-2 rounded-lg border border-blue-500/30 bg-white p-2 dark:bg-slate-900">
                         <Store className="h-4 w-4 shrink-0 text-blue-600" />
                         <input
@@ -1339,7 +1530,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                         </label>
                       </div>
                     )}
-                    {(compRentMode === 'restaurante' || compRentMode === 'ambas') && (
+                    {(compRentMode === 'restaurante' || compRentMode === 'ambas' || compMods.restaurante) && (
                       <div className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-white p-2 dark:bg-slate-900">
                         <Utensils className="h-4 w-4 shrink-0 text-red-600" />
                         <input
@@ -1356,6 +1547,26 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                             onChange={(e) => setCompRestPagado(e.target.checked)}
                           />
                           <span>Restaurante Pagado</span>
+                        </label>
+                      </div>
+                    )}
+                    {(compGymActiva || compRentMode === 'gimnasio' || compMods.gimnasio) && (
+                      <div className="flex items-center gap-2 rounded-lg border border-cyan-500/30 bg-white p-2 dark:bg-slate-900">
+                        <Dumbbell className="h-4 w-4 shrink-0 text-cyan-500" />
+                        <input
+                          type="number"
+                          value={compGymMonto}
+                          onChange={(e) => setCompGymMonto(e.target.value)}
+                          placeholder="$ Gimnasio"
+                          className="h-8 w-24 rounded border border-slate-200 bg-slate-50 px-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                        />
+                        <label className="flex items-center gap-1.5 text-[11px]">
+                          <input
+                            type="checkbox"
+                            checked={compGymPagado}
+                            onChange={(e) => setCompGymPagado(e.target.checked)}
+                          />
+                          <span>Gimnasio Pagado</span>
                         </label>
                       </div>
                     )}
@@ -1400,11 +1611,13 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                         <Building2 className="h-3.5 w-3.5 text-blue-600" />
                         <span>{c.nombre}</span>
                         <span className="font-mono text-[10px] font-medium text-blue-600 dark:text-blue-400">
-                          {c.renta?.modo === 'ambas'
-                            ? 'Tienda + Rest.'
-                            : c.renta?.modo === 'restaurante'
-                            ? 'Restaurante'
-                            : 'Tienda POS'}
+                          {[
+                            c.modulos?.punto_venta || c.renta?.tienda?.activa ? 'Tienda' : null,
+                            c.modulos?.restaurante || c.renta?.restaurante?.activa ? 'Rest.' : null,
+                            c.modulos?.gimnasio || c.renta?.gimnasio?.activa ? 'Gimnasio' : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' + ') || 'Tienda POS'}
                         </span>
                       </div>
                       <div className="font-mono text-[11px] text-slate-500">
@@ -1426,6 +1639,8 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                             c.renta?.modo ||
                             (c.modulos?.punto_venta && c.modulos?.restaurante
                               ? 'ambas'
+                              : c.modulos?.gimnasio
+                              ? 'gimnasio'
                               : c.modulos?.restaurante
                               ? 'restaurante'
                               : 'tienda');
@@ -1434,6 +1649,9 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                           setCompTiendaPagado(c.renta?.tienda?.pagado ?? Boolean(c.modulos?.punto_venta));
                           setCompRestMonto(String(c.renta?.restaurante?.monto ?? 499));
                           setCompRestPagado(c.renta?.restaurante?.pagado ?? Boolean(c.modulos?.restaurante));
+                          setCompGymActiva(Boolean(c.modulos?.gimnasio || c.renta?.gimnasio?.activa));
+                          setCompGymMonto(String(c.renta?.gimnasio?.monto ?? 499));
+                          setCompGymPagado(c.renta?.gimnasio?.pagado ?? Boolean(c.modulos?.gimnasio));
                         }}
                         className="flex h-8 w-8 items-center justify-center rounded-lg text-blue-600 hover:bg-blue-50"
                       >
@@ -1458,14 +1676,14 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
             </div>
           </div>
 
-          {/* EXCLUSIVE SUBSCRIPTION APPROVAL & TIME CONTROL FOR ckriecss@gmail.com */}
+          {/* EXCLUSIVE SUBSCRIPTION APPROVAL & TIME CONTROL FOR CREATOR SUPERADMINS */}
           {isCkriecsSuperAdmin && (
             <div className="rounded-2xl border border-emerald-500/40 bg-white p-5 dark:bg-slate-900">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400">
                   <CalendarClock className="h-5 w-5" />
                   <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                    Aprobación y Asignación de Tiempos (Exclusivo ckriecss@gmail.com)
+                    Aprobación y Asignación de Tiempos (Creador Master)
                   </h3>
                 </div>
                 <span className="font-mono text-xs text-slate-500">
@@ -1601,14 +1819,22 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                               [
                                 ['tienda', 'Solo Tienda'],
                                 ['restaurante', 'Solo Restaurante'],
-                                ['ambas', 'Ambas (2 Pagos)'],
+                                ['gimnasio', 'Solo Gimnasio'],
+                                ['ambas', 'Tienda + Rest.'],
                               ] as const
                             ).map(([m, lbl]) => {
-                              const currentMode =
+                              const posAct = Boolean(c.renta?.tienda?.activa ?? c.modulos?.punto_venta);
+                              const restAct = Boolean(c.renta?.restaurante?.activa ?? c.modulos?.restaurante);
+                              const gymAct = Boolean(c.renta?.gimnasio?.activa ?? c.modulos?.gimnasio);
+                              const currentMode: RentActivityMode =
                                 c.renta?.modo ||
-                                (c.modulos?.punto_venta && c.modulos?.restaurante
+                                (posAct && restAct && gymAct
+                                  ? 'personalizada'
+                                  : posAct && restAct
                                   ? 'ambas'
-                                  : c.modulos?.restaurante
+                                  : gymAct && !posAct && !restAct
+                                  ? 'gimnasio'
+                                  : restAct
                                   ? 'restaurante'
                                   : 'tienda');
                               return (
@@ -1622,7 +1848,10 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                                       c.renta?.tienda?.pagado ?? true,
                                       c.renta?.restaurante?.monto ?? 499,
                                       c.renta?.restaurante?.pagado ?? true,
-                                      c.vencimiento
+                                      c.vencimiento,
+                                      m === 'gimnasio',
+                                      c.renta?.gimnasio?.monto ?? 499,
+                                      c.renta?.gimnasio?.pagado ?? true
                                     );
                                     void updateCompanySubscription(c.id, { renta: nextRenta });
                                   }}
@@ -1636,6 +1865,53 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                                 </button>
                               );
                             })}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const posAct = Boolean(c.renta?.tienda?.activa ?? c.modulos?.punto_venta);
+                                const restAct = Boolean(c.renta?.restaurante?.activa ?? c.modulos?.restaurante);
+                                const gymAct = !Boolean(c.renta?.gimnasio?.activa ?? c.modulos?.gimnasio);
+                                const nextModo: RentActivityMode =
+                                  gymAct && (posAct || restAct)
+                                    ? 'personalizada'
+                                    : gymAct
+                                    ? 'gimnasio'
+                                    : posAct && restAct
+                                    ? 'ambas'
+                                    : restAct
+                                    ? 'restaurante'
+                                    : 'tienda';
+                                const nextRenta: CompanyRentConfig = {
+                                  modo: nextModo,
+                                  tienda: {
+                                    activa: posAct,
+                                    monto: posAct ? (c.renta?.tienda?.monto ?? 499) : 0,
+                                    pagado: posAct ? (c.renta?.tienda?.pagado ?? true) : false,
+                                    vencimiento: c.vencimiento,
+                                  },
+                                  restaurante: {
+                                    activa: restAct,
+                                    monto: restAct ? (c.renta?.restaurante?.monto ?? 499) : 0,
+                                    pagado: restAct ? (c.renta?.restaurante?.pagado ?? true) : false,
+                                    vencimiento: c.vencimiento,
+                                  },
+                                  gimnasio: {
+                                    activa: gymAct,
+                                    monto: gymAct ? (c.renta?.gimnasio?.monto ?? 499) : 0,
+                                    pagado: gymAct ? (c.renta?.gimnasio?.pagado ?? true) : false,
+                                    vencimiento: c.vencimiento,
+                                  },
+                                };
+                                void updateCompanySubscription(c.id, { renta: nextRenta });
+                              }}
+                              className={`h-7 rounded-lg px-2 text-[11px] font-semibold ${
+                                c.renta?.gimnasio?.activa || c.modulos?.gimnasio
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'border border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                              }`}
+                            >
+                              {c.renta?.gimnasio?.activa || c.modulos?.gimnasio ? 'Gym: Activo' : '+ Gimnasio'}
+                            </button>
                             {c.renta?.tienda?.activa && (
                               <button
                                 type="button"
@@ -1676,6 +1952,29 @@ export const AdminModule: React.FC<AdminModuleProps> = ({
                               >
                                 Rest. ${c.renta.restaurante.monto}:{' '}
                                 {c.renta.restaurante.pagado ? 'Pagado' : 'Pendiente'}
+                              </button>
+                            )}
+                            {c.renta?.gimnasio?.activa && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextRenta = {
+                                    ...c.renta!,
+                                    gimnasio: {
+                                      ...c.renta!.gimnasio!,
+                                      pagado: !c.renta!.gimnasio!.pagado,
+                                    },
+                                  };
+                                  void updateCompanySubscription(c.id, { renta: nextRenta });
+                                }}
+                                className={`h-7 rounded-lg px-2 font-mono text-[11px] font-bold ${
+                                  c.renta.gimnasio.pagado
+                                    ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-300'
+                                    : 'bg-amber-600/15 text-amber-700 dark:text-amber-300'
+                                }`}
+                              >
+                                Gimnasio ${c.renta.gimnasio.monto}:{' '}
+                                {c.renta.gimnasio.pagado ? 'Pagado' : 'Pendiente'}
                               </button>
                             )}
                           </div>
