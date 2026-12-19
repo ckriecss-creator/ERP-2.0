@@ -114,7 +114,9 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
     inventario_compras: false,
   };
 
-  const isGymCompany = Boolean(cMods.gimnasio || company.renta?.gimnasio?.activa);
+  const isGymCompany = Boolean(
+    company.id === 'master' || cMods.gimnasio || company.renta?.gimnasio?.activa
+  );
 
   const isPureGymMember = Boolean(
     isGymCompany &&

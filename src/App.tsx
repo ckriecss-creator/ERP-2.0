@@ -159,7 +159,7 @@ export default function App() {
       setActiveModule('inicio');
     } else if (
       activeModule === 'gimnasio' &&
-      ((!cMods.gimnasio && !state.company.renta?.gimnasio?.activa) ||
+      ((state.company.id !== 'master' && !cMods.gimnasio && !state.company.renta?.gimnasio?.activa) ||
         (!isAdmin && !uMods.gimnasio && !uMods.gimnasio_coach && !uMods.gimnasio_cliente))
     ) {
       setActiveModule('inicio');

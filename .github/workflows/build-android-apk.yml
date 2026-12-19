@@ -51,7 +51,8 @@ jobs:
         env:
           CAPACITOR_SERVER_URL: ${{ github.event.inputs.server_url }}
         run: |
-          npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android @capacitor/local-notifications
+          npm install --no-save --legacy-peer-deps @capacitor/core@8.7.1 @capacitor/cli@8.7.1 @capacitor/android@8.7.1 @capacitor/local-notifications@8.3.2
+          rm -rf android
           npx cap add android
           node -e '
             const fs = require("fs");

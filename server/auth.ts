@@ -177,6 +177,14 @@ export function ensureMasterCompanyRecord(correo?: string, passwordHash?: string
       existing.passwordHash = passwordHash;
       changed = true;
     }
+    if (!existing.modulos?.gimnasio) {
+      existing.modulos = {
+        ...existing.modulos,
+        gimnasio: true,
+        gimnasio_coach: true,
+      };
+      changed = true;
+    }
     if (changed) saveCompanies(companies);
     return existing;
   }
@@ -194,6 +202,8 @@ export function ensureMasterCompanyRecord(correo?: string, passwordHash?: string
       archivos: true,
       punto_venta: true,
       restaurante: true,
+      gimnasio: true,
+      gimnasio_coach: true,
       contabilidad: true,
       configuracion: true,
     },

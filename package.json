@@ -1,8 +1,11 @@
 {
   "name": "cistek-erp-corporativo",
+  "description": "Sistema ERP multi-empresa para PC y Android con Punto de Venta, Restaurante, Gimnasio, Contabilidad y Almacén.",
+  "author": "CISTek",
   "private": true,
   "version": "1.0.0",
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
@@ -12,8 +15,8 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@capacitor/core": "^9.2.0",
-    "@capacitor/local-notifications": "^9.0.0",
+    "@capacitor/core": "^8.7.1",
+    "@capacitor/local-notifications": "^8.3.2",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/multer": "^2.3.0",

@@ -1292,6 +1292,8 @@ app.post('/api/auth/google-login', async (req, res) => {
             archivos: true,
             punto_venta: true,
             restaurante: true,
+            gimnasio: true,
+            gimnasio_coach: true,
             contabilidad: true,
             configuracion: true,
             ventas: true,
