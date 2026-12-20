@@ -191,6 +191,28 @@ function scheduleTone(
   osc.stop(now + durationSec + 0.03);
 }
 
+const LEGACY_SOUND_ALIASES: Record<string, string> = {
+  campana_clasica: 'alerta_corporativa',
+  alarma_urgente: 'sirena_urgente',
+  timbre_calendario: 'calendario_campana',
+  chime_mensajes: 'chat_burbuja',
+  ding_dong: 'timbre_recepcion',
+  radar_corto: 'pulso_radar',
+  marimba_brillante: 'marimba_brisa',
+  cristal_agudo: 'cristal_suave',
+  notificacion_triple: 'arpegio_ascendente',
+  sirena_suave: 'sirena_urgente',
+  goteo_digital: 'eco_digital',
+  acorde_exitoso: 'acorde_exito',
+  bocinazo_cocina: 'campana_cocina',
+  eco_sonar: 'eco_digital',
+  beep_caja: 'caja_registradora',
+  melodia_arpegio: 'arpegio_ascendente',
+  toque_madera: 'xilofono_alegre',
+  alerta_militar: 'beep_tactico',
+  gong_suave: 'gong_zen',
+};
+
 export function playCatalogSound(
   soundId: string = DEFAULT_ALERT_SOUND_ID,
   customSounds?: Record<string, CustomSoundEntry>
@@ -221,7 +243,9 @@ export function playCatalogSound(
     const ctx = getOrCreateAudioContext();
     if (!ctx) return;
 
-    switch (soundId) {
+    const resolvedId = LEGACY_SOUND_ALIASES[soundId] || soundId;
+
+    switch (resolvedId) {
       case 'alerta_corporativa':
         scheduleTone(ctx, 783.99, 0, 0.16, 'triangle', 0.26);
         scheduleTone(ctx, 1046.5, 0.17, 0.26, 'triangle', 0.28);

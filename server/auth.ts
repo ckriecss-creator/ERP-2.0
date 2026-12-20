@@ -1,6 +1,10 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import type { Request, Response, NextFunction } from 'express';
 import {
+  DATA_DIR,
+  ensureDir,
   loadCompanies,
   saveCompanies,
   loadCompanyUsers,
@@ -9,11 +13,30 @@ import {
 } from './storage.ts';
 import type { CompanyRecord, UserRecord, UserRole } from './types.ts';
 
-const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
+let cachedGeneratedSecret: string | null = null;
 
 function getSessionSecret(): string {
   const envSecret = process.env.SESSION_SECRET?.trim();
-  return envSecret && envSecret.length >= 16 ? envSecret : EPHEMERAL_SECRET;
+  if (envSecret && envSecret.length >= 16) return envSecret;
+  if (cachedGeneratedSecret) return cachedGeneratedSecret;
+  try {
+    ensureDir(DATA_DIR);
+    const secretFile = path.join(DATA_DIR, '.session-secret');
+    if (fs.existsSync(secretFile)) {
+      const existing = fs.readFileSync(secretFile, 'utf8').trim();
+      if (existing.length >= 32) {
+        cachedGeneratedSecret = existing;
+        return cachedGeneratedSecret;
+      }
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretFile, generated, { encoding: 'utf8', mode: 0o600 });
+    cachedGeneratedSecret = generated;
+    return cachedGeneratedSecret;
+  } catch {
+    cachedGeneratedSecret = crypto.randomBytes(32).toString('hex');
+    return cachedGeneratedSecret;
+  }
 }
 
 export function hashPassword(password: string): string {
@@ -36,17 +59,41 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   }
 }
 
+export function verifyConstantTimeText(candidate: string, expected: string): boolean {
+  if (!candidate || !expected) return false;
+  const a = crypto.createHash('sha256').update(candidate, 'utf8').digest();
+  const b = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 export const CREATOR_EMAILS = ['ckriecss@gmail.com', 'ckriecs@gmail.com'] as const;
+
+// One-way salted scrypt hash (no plaintext password stored anywhere in source or EXE).
+// Can be overridden by process.env.MASTER_ADMIN_PASSWORD or by changing the password inside the ERP.
+export const DEFAULT_CREATOR_PASSWORD_HASH =
+  '76aebe93dc753a7dd1e45a79b790f5f2:68472b9dc4247834f64f1f3487e12d2f10cd7b4966c0e622629078b9e7ed9b6190b9c4a620d8b8e5f6178d73dae6240a3742685c254febeb78ac39077ff7e4f8';
+
+export function getCreatorEmails(): string[] {
+  const set = new Set<string>();
+  const envSingle = process.env.MASTER_ADMIN_EMAIL?.trim().toLowerCase();
+  if (envSingle && envSingle.includes('@')) set.add(envSingle);
+  const envList = process.env.MASTER_ADMIN_EMAILS?.trim();
+  if (envList) {
+    for (const part of envList.split(',')) {
+      const clean = part.trim().toLowerCase();
+      if (clean && clean.includes('@')) set.add(clean);
+    }
+  }
+  for (const email of CREATOR_EMAILS) {
+    set.add(email);
+  }
+  return Array.from(set);
+}
 
 export function isCreatorEmail(email?: string | null): boolean {
   const clean = (email || '').trim().toLowerCase();
   if (!clean) return false;
-  const envEmail = process.env.MASTER_ADMIN_EMAIL?.trim().toLowerCase();
-  return (
-    (Boolean(envEmail) && clean === envEmail) ||
-    clean === 'ckriecss@gmail.com' ||
-    clean === 'ckriecs@gmail.com'
-  );
+  return getCreatorEmails().includes(clean);
 }
 
 export interface SessionTokenPayload {
@@ -152,10 +199,13 @@ export function requireCkriecsSuperAdmin(req: AuthedRequest, res: Response, next
 }
 
 export function isMasterBootstrapped(): boolean {
+  if (DEFAULT_CREATOR_PASSWORD_HASH) return true;
   const envPass = process.env.MASTER_ADMIN_PASSWORD?.trim();
   if (envPass) return true;
+  const masterCompany = loadCompanies().find((c) => c.id === 'master');
+  if (masterCompany?.passwordHash) return true;
   const users = loadCompanyUsers('master');
-  return users.some((u) => u.role === 'creador');
+  return users.some((u) => u.role === 'creador' && Boolean(u.passwordHash));
 }
 
 export function ensureMasterCompanyRecord(correo?: string, passwordHash?: string): CompanyRecord {
@@ -177,11 +227,15 @@ export function ensureMasterCompanyRecord(correo?: string, passwordHash?: string
       existing.passwordHash = passwordHash;
       changed = true;
     }
-    if (!existing.modulos?.gimnasio) {
+    if (!existing.modulos || !existing.modulos.gimnasio || !existing.modulos.archivos || !existing.modulos.punto_venta || !existing.modulos.restaurante || !existing.modulos.contabilidad || !existing.modulos.configuracion) {
       existing.modulos = {
         ...existing.modulos,
+        archivos: true,
+        punto_venta: true,
+        restaurante: true,
         gimnasio: true,
-        gimnasio_coach: true,
+        contabilidad: true,
+        configuracion: true,
       };
       changed = true;
     }
@@ -203,7 +257,6 @@ export function ensureMasterCompanyRecord(correo?: string, passwordHash?: string
       punto_venta: true,
       restaurante: true,
       gimnasio: true,
-      gimnasio_coach: true,
       contabilidad: true,
       configuracion: true,
     },

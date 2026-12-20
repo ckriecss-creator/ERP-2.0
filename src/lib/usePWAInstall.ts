@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { isElectronApp, isNativeCapacitorApp } from './serverConnection';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -7,11 +8,13 @@ interface BeforeInstallPromptEvent extends Event {
 
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
+  const [isInstalled, setIsInstalled] = useState(() => isNativeCapacitorApp() || isElectronApp());
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
     const isStandalone =
+      isNativeCapacitorApp() ||
+      isElectronApp() ||
       window.matchMedia('(display-mode: standalone)').matches ||
       (window.navigator as unknown as { standalone?: boolean }).standalone === true;
     setIsInstalled(isStandalone);

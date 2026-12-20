@@ -11,8 +11,10 @@ import type {
   StorageFolder,
 } from './types.ts';
 
-export const BASE_DIR = path.resolve(process.cwd());
-export const DATA_DIR = path.resolve(BASE_DIR, 'data');
+export const BASE_DIR = path.resolve(process.env.CISTEK_APP_ROOT || process.cwd());
+export const DATA_DIR = process.env.CISTEK_DATA_DIR?.trim()
+  ? path.resolve(process.env.CISTEK_DATA_DIR.trim())
+  : path.resolve(BASE_DIR, 'data');
 export const COMPANIES_DIR = path.resolve(DATA_DIR, 'companies');
 export const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 
@@ -52,9 +54,36 @@ export function loadJson<T>(filePath: string, fallback: T): T {
 
 export function saveJson<T>(filePath: string, data: T): void {
   ensureDir(path.dirname(filePath));
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  const payload = JSON.stringify(data, null, 2);
+  const rand = Math.random().toString(36).slice(2, 8);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${rand}.tmp`;
+  fs.writeFileSync(tmpPath, payload, 'utf-8');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if ((code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') && attempt < 2) {
+        continue;
+      }
+      if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') {
+        fs.copyFileSync(tmpPath, filePath);
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignore temp cleanup error on Windows lock
+        }
+        return;
+      }
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
+  }
 }
 
 export function getCompanyDir(companyId: string): string {

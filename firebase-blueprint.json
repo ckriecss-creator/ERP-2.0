@@ -43,7 +43,7 @@
         "companyId": { "type": "string", "minLength": 2, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "clientTxId": { "type": "string", "minLength": 1, "maxLength": 120, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "kind": { "type": "string", "enum": ["sale", "cash", "payment", "purchase", "quote", "alert"] },
+        "kind": { "type": "string", "enum": ["sale", "cash", "payment", "purchase", "quote", "alert", "note", "calendar", "chat"] },
         "folio": { "type": "string", "maxLength": 64 },
         "cliente": { "type": "string", "maxLength": 140 },
         "metodoPago": { "type": "string", "maxLength": 40 },
@@ -73,12 +73,53 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["companyId", "ownerUid", "codigo", "descripcion", "precio1", "stock", "createdAt", "updatedAt"]
+    },
+    "BackupMeta": {
+      "title": "BackupMeta",
+      "description": "Metadatos del último respaldo completo en la nube por empresa.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "revision": { "type": "number" },
+        "snapshotId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "hostName": { "type": "string", "maxLength": 120 },
+        "appVersion": { "type": "string", "maxLength": 32 },
+        "sectionCount": { "type": "number" },
+        "totalRecords": { "type": "number" },
+        "sectionIds": { "type": "array" },
+        "uploadedBy": { "type": "string", "maxLength": 80 },
+        "uploadedByEmail": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "ownerUid", "revision", "snapshotId", "sectionCount", "totalRecords", "sectionIds", "createdAt", "updatedAt"]
+    },
+    "BackupSection": {
+      "title": "BackupSection",
+      "description": "Fragmento de sección del respaldo completo en la nube.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "minLength": 2, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sectionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sectionKey": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "kind": { "type": "string", "enum": ["array", "object"] },
+        "partIndex": { "type": "number" },
+        "totalParts": { "type": "number" },
+        "snapshotId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "items": { "type": "array" },
+        "payload": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "ownerUid", "sectionId", "sectionKey", "kind", "partIndex", "totalParts", "snapshotId", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/companies/{companyId}": {
       "schema": { "$ref": "#/entities/CompanyCloud" },
-      "description": "Empresas registradas con control de vigencia y suscripción administrado por ckriecss@gmail.com"
+      "description": "Empresas registradas con control de vigencia y suscripción administrado por ckriecss@gmail.com y ckriecs@gmail.com"
     },
     "/companies/{companyId}/members/{memberId}": {
       "schema": { "$ref": "#/entities/CompanyMember" },
@@ -86,11 +127,19 @@
     },
     "/companies/{companyId}/transactions/{txId}": {
       "schema": { "$ref": "#/entities/CloudTransaction" },
-      "description": "Movimientos POS, caja, abonos, cotizaciones y compras sincronizados"
+      "description": "Movimientos POS, caja, abonos, cotizaciones, compras, notas, calendario y chat sincronizados"
     },
     "/companies/{companyId}/catalog/{itemId}": {
       "schema": { "$ref": "#/entities/CatalogCloudItem" },
       "description": "Catálogo de productos respaldado en Google Cloud Firestore"
+    },
+    "/companies/{companyId}/backupMeta/{metaId}": {
+      "schema": { "$ref": "#/entities/BackupMeta" },
+      "description": "Metadatos del respaldo completo en la nube"
+    },
+    "/companies/{companyId}/backupSections/{sectionId}": {
+      "schema": { "$ref": "#/entities/BackupSection" },
+      "description": "Secciones fragmentadas del respaldo completo en la nube"
     },
     "/users/{userId}/transactions/{txId}": {
       "schema": { "$ref": "#/entities/CloudTransaction" },

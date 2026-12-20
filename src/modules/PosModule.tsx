@@ -15,6 +15,7 @@ import {
   Search,
   ShoppingBag,
   ShoppingCart,
+  Sparkles,
   Trash2,
   Truck,
   Users,
@@ -24,12 +25,17 @@ import {
 import { apiRequest, buildUploadUrl, uploadFile } from '../lib/api';
 import { syncCatalogProductToCloud, syncTransactionToCloud } from '../lib/cloudMirror';
 import { enqueueOfflineOp, isOfflineNetworkError, makeClientTxId } from '../lib/offlineSync';
+import { filterAndSortProducts, getProductPriceLevels, getProductSuppliers } from '../lib/productSearch';
+import { AiProductToolsModal } from '../components/AiProductToolsModal';
+import { ProductChartsModal } from '../components/ProductChartsModal';
 import type {
   AccountLedgerEntry,
   BootstrapData,
   CashMovement,
   ClientItem,
+  InventoryMovement,
   ModulePermissions,
+  ProductAiSource,
   ProductItem,
   PublicCompany,
   PurchaseLineItem,
@@ -54,6 +60,7 @@ interface PosModuleProps {
   cotizaciones: QuoteRecord[];
   compras: PurchaseRecord[];
   cuentasClientes: AccountLedgerEntry[];
+  movimientosInventario?: InventoryMovement[];
   onLocalBootstrapUpdate?: (updater: (prev: BootstrapData) => BootstrapData) => void;
   notify: (title: string, msg: string) => void;
 }
@@ -105,6 +112,7 @@ export const PosModule: React.FC<PosModuleProps> = ({
   cotizaciones,
   compras,
   cuentasClientes,
+  movimientosInventario = [],
   onLocalBootstrapUpdate,
   notify,
 }) => {
@@ -146,6 +154,18 @@ export const PosModule: React.FC<PosModuleProps> = ({
   const [pPhotos, setPPhotos] = useState<string[]>([]);
   const [pDesc, setPDesc] = useState('');
   const [pSpecs, setPSpecs] = useState('');
+  const [pCompat, setPCompat] = useState('');
+  const [pMedidas, setPMedidas] = useState('');
+  const [pTechSpecs, setPTechSpecs] = useState('');
+  const [pAiSources, setPAiSources] = useState<ProductAiSource[]>([]);
+  const [enrichingAi, setEnrichingAi] = useState(false);
+  const [pExtraSuppliers, setPExtraSuppliers] = useState<string[]>([]);
+  const [pNewSupplierText, setPNewSupplierText] = useState('');
+  const [catSupplierFilter, setCatSupplierFilter] = useState('todos');
+  const [catOnlyMissing, setCatOnlyMissing] = useState(false);
+  const [aiModalOpen, setAiModalOpen] = useState(false);
+  const [aiModalTab, setAiModalTab] = useState<'chat' | 'import'>('chat');
+  const [chartProduct, setChartProduct] = useState<ProductItem | null>(null);
   const [pDept, setPDept] = useState('General');
   const [pCategory, setPCategory] = useState('General');
   const [pUnit, setPUnit] = useState('PZA');
@@ -208,8 +228,9 @@ export const PosModule: React.FC<PosModuleProps> = ({
   // 6. CONSULTAS & DEVOLUCIONES STATE
   // ==========================================
   const [consPeriod, setConsPeriod] = useState<'hoy' | 'mes' | 'anio' | 'todo'>('hoy');
-  const [consSubView, setConsSubView] = useState<'ventas' | 'cotizaciones' | 'compras'>('ventas');
+  const [consSubView, setConsSubView] = useState<'ventas' | 'cotizaciones' | 'compras' | 'movimientos' | 'faltantes'>('ventas');
   const [consSearch, setConsSearch] = useState('');
+  const [consSupplierFilter, setConsSupplierFilter] = useState('todos');
   const [detailSale, setDetailSale] = useState<SaleRecord | null>(null);
   const [returnQuantities, setReturnQuantities] = useState<Record<string, number>>({});
   const [detailPurchase, setDetailPurchase] = useState<PurchaseRecord | null>(null);
@@ -258,8 +279,11 @@ export const PosModule: React.FC<PosModuleProps> = ({
   );
 
   const getPriceForClient = (prod: ProductItem): number => {
-    const tier = selectedClientObj?.num_precio || 1;
-    const val = prod.precios_con_impuesto?.[tier - 1] ?? prod.precio_1 ?? 0;
+    const tier = Math.min(3, Math.max(1, selectedClientObj?.num_precio || 1));
+    const levels = getProductPriceLevels(prod);
+    const chosen = levels.find((l) => l.level === tier);
+    const p1 = levels.find((l) => l.level === 1);
+    const val = chosen && chosen.value > 0 ? chosen.value : p1?.value || prod.precio_1 || 0;
     return Number(val || 0);
   };
 
@@ -267,19 +291,31 @@ export const PosModule: React.FC<PosModuleProps> = ({
   const handleSelectSaleClient = (clientName: string) => {
     setSaleClient(clientName);
     const cli = clientes.find((c) => c.nombre === clientName);
-    const tier = cli?.num_precio || 1;
+    const tier = Math.min(3, Math.max(1, cli?.num_precio || 1));
     setCart((prev) =>
       prev.map((line) => {
         const prod = inventario.find((p) => p.codigo === line.codigo);
         if (!prod) return line;
-        const nextPrice = Number(prod.precios_con_impuesto?.[tier - 1] ?? prod.precio_1 ?? line.precio_venta);
-        return { ...line, precio_venta: nextPrice };
+        const levels = getProductPriceLevels(prod);
+        const chosen = levels.find((l) => l.level === tier);
+        const p1 = levels.find((l) => l.level === 1);
+        const nextPrice = Number(
+          chosen && chosen.value > 0 ? chosen.value : p1?.value || prod.precio_1 || line.precio_venta
+        );
+        return {
+          ...line,
+          precio_nivel: tier,
+          precio_base: nextPrice,
+          ajuste_porcentaje: 0,
+          precio_venta: nextPrice,
+        };
       })
     );
   };
 
   const addProductToCart = (prod: ProductItem, qty = saleQtyInput) => {
     const q = Math.max(0.01, Number(qty || 1));
+    const tier = Math.min(3, Math.max(1, selectedClientObj?.num_precio || 1));
     const unitPrice = getPriceForClient(prod);
     setCart((prev) => {
       const idx = prev.findIndex((i) => i.codigo === prod.codigo);
@@ -295,6 +331,9 @@ export const PosModule: React.FC<PosModuleProps> = ({
           descripcion: prod.descripcion,
           cantidad: q,
           precio_venta: unitPrice,
+          precio_base: unitPrice,
+          precio_nivel: tier,
+          ajuste_porcentaje: 0,
           precio_compra: prod.costo_neto || 0,
           fotos: prod.fotos || [],
         },
@@ -302,17 +341,64 @@ export const PosModule: React.FC<PosModuleProps> = ({
     });
   };
 
+  const applyLinePriceTier = (idx: number, level: number) => {
+    setCart((prev) =>
+      prev.map((line, i) => {
+        if (i !== idx) return line;
+        const prod = inventario.find((p) => p.codigo === line.codigo);
+        if (!prod) return line;
+        const levels = getProductPriceLevels(prod);
+        const found = levels.find((l) => l.level === level);
+        const base = Number(found?.value || prod.precio_1 || line.precio_venta);
+        return {
+          ...line,
+          precio_nivel: level,
+          precio_base: base,
+          ajuste_porcentaje: 0,
+          precio_venta: base,
+        };
+      })
+    );
+  };
+
+  const applyLineManualPrice = (idx: number, rawPrice: number) => {
+    const clean = Math.max(0, Number.isFinite(rawPrice) ? rawPrice : 0);
+    setCart((prev) =>
+      prev.map((line, i) => {
+        if (i !== idx) return line;
+        const base = Number(line.precio_base ?? line.precio_venta) || clean || 1;
+        const pct = base > 0 ? Number((((clean - base) / base) * 100).toFixed(2)) : 0;
+        return {
+          ...line,
+          precio_venta: clean,
+          ajuste_porcentaje: pct,
+        };
+      })
+    );
+  };
+
+  const applyLinePercentAdjust = (idx: number, pct: number) => {
+    const cleanPct = Number.isFinite(pct) ? pct : 0;
+    setCart((prev) =>
+      prev.map((line, i) => {
+        if (i !== idx) return line;
+        const base = Number(line.precio_base ?? line.precio_venta) || 0;
+        const nextPrice = Math.max(0, Number((base * (1 + cleanPct / 100)).toFixed(2)));
+        return {
+          ...line,
+          precio_base: base,
+          ajuste_porcentaje: cleanPct,
+          precio_venta: nextPrice,
+        };
+      })
+    );
+  };
+
   const handleSaleSearchKeyDown = (e: React.KeyboardEvent) => {
     if (e.key !== 'Enter' || !saleSearch.trim()) return;
     e.preventDefault();
-    const term = saleSearch.trim().toLowerCase();
-    const exact = inventario.find(
-      (p) =>
-        p.codigo.toLowerCase() === term ||
-        (p.codigos || []).some((c) => c.toLowerCase() === term)
-    );
-    const candidate =
-      exact || inventario.find((p) => p.descripcion.toLowerCase().includes(term));
+    const ranked = filterAndSortProducts(inventario, saleSearch);
+    const candidate = ranked[0];
     if (candidate) {
       addProductToCart(candidate, saleQtyInput);
       setSaleSearch('');
@@ -562,6 +648,12 @@ export const PosModule: React.FC<PosModuleProps> = ({
     setPPhotos([]);
     setPDesc('');
     setPSpecs('');
+    setPCompat('');
+    setPMedidas('');
+    setPTechSpecs('');
+    setPAiSources([]);
+    setPExtraSuppliers([]);
+    setPNewSupplierText('');
     setPDept('General');
     setPCategory('General');
     setPUnit('PZA');
@@ -582,6 +674,12 @@ export const PosModule: React.FC<PosModuleProps> = ({
     setPPhotos(p.fotos || []);
     setPDesc(p.descripcion);
     setPSpecs(p.caracteristicas || '');
+    setPCompat(p.compatibilidad || '');
+    setPMedidas(p.medidas || '');
+    setPTechSpecs(p.especificaciones || '');
+    setPAiSources(p.fuentes_ia || []);
+    setPExtraSuppliers(getProductSuppliers(p));
+    setPNewSupplierText('');
     setPDept(p.departamento || 'General');
     setPCategory(p.categoria || 'General');
     setPUnit(p.unidad || 'PZA');
@@ -611,6 +709,40 @@ export const PosModule: React.FC<PosModuleProps> = ({
     setCatFormOpen(true);
   };
 
+  const handleEnrichProductAi = async () => {
+    if (!pDesc.trim() && !pCode.trim()) {
+      notify('IA Producto', 'Ingresa al menos código o descripción primero.');
+      return;
+    }
+    setEnrichingAi(true);
+    try {
+      const res = await apiRequest<{
+        compatibilidad: string;
+        medidas: string;
+        especificaciones: string;
+        caracteristicas: string;
+        fuentes_ia: ProductAiSource[];
+      }>('/api/ai/product-enrich', {
+        method: 'POST',
+        body: JSON.stringify({
+          codigo: pCode.trim(),
+          descripcion: pDesc.trim(),
+          caracteristicas: pSpecs.trim(),
+        }),
+      });
+      if (res.compatibilidad) setPCompat(res.compatibilidad);
+      if (res.medidas) setPMedidas(res.medidas);
+      if (res.especificaciones) setPTechSpecs(res.especificaciones);
+      if (res.caracteristicas && !pSpecs.trim()) setPSpecs(res.caracteristicas);
+      if (res.fuentes_ia?.length) setPAiSources(res.fuentes_ia);
+      notify('IA Producto', 'Especificaciones consultadas en internet y llenadas.');
+    } catch (err) {
+      notify('Error IA', (err as Error).message);
+    } finally {
+      setEnrichingAi(false);
+    }
+  };
+
   const handleUploadProductPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || pPhotos.length >= 5) return;
@@ -627,18 +759,29 @@ export const PosModule: React.FC<PosModuleProps> = ({
 
   const saveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    const combinedSuppliers = Array.from(
+      new Set([
+        ...pExtraSuppliers.map((s) => s.trim()).filter(Boolean),
+        ...pSupCosts.map((sc) => sc.prov.trim()).filter(Boolean),
+      ])
+    );
     const productPayload: ProductItem = {
       codigo: pCode.trim(),
       codigos: Array.from(new Set([pCode.trim(), ...pAltCodes])).filter(Boolean),
       fotos: pPhotos,
       descripcion: pDesc.trim(),
       caracteristicas: pSpecs.trim(),
+      compatibilidad: pCompat.trim(),
+      medidas: pMedidas.trim(),
+      especificaciones: pTechSpecs.trim(),
+      fuentes_ia: pAiSources,
       departamento: pDept.trim() || 'General',
       categoria: pCategory.trim() || 'General',
       unidad: pUnit,
       control_inventario: pTrackStock,
       impuestos: Number(pTaxPct || 0),
       proveedores_costos: pSupCosts,
+      proveedores: combinedSuppliers,
       costo_neto: Number(pCostNet || 0),
       precios: pPricesNoTax.map(Number),
       precios_con_impuesto: pPricesWithTax.map(Number),
@@ -1004,29 +1147,26 @@ export const PosModule: React.FC<PosModuleProps> = ({
   ];
   const tabDefs = allTabDefs.filter((t) => t.allowed);
 
-  const filteredCatalog = useMemo(() => {
-    const q = catSearch.trim().toLowerCase();
-    if (!q) return inventario;
-    return inventario.filter(
-      (p) =>
-        p.codigo.toLowerCase().includes(q) ||
-        p.descripcion.toLowerCase().includes(q) ||
-        p.categoria.toLowerCase().includes(q)
-    );
-  }, [inventario, catSearch]);
+  const allKnownSuppliers = useMemo(() => {
+    const set = new Set<string>();
+    proveedores.forEach((s) => s.nombre && set.add(s.nombre));
+    inventario.forEach((p) => getProductSuppliers(p).forEach((s) => set.add(s)));
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'es'));
+  }, [proveedores, inventario]);
 
-  const filteredSaleCatalog = useMemo(() => {
-    const q = saleSearch.trim().toLowerCase();
-    if (!q) return inventario.slice(0, 24);
-    return inventario
-      .filter(
-        (p) =>
-          p.codigo.toLowerCase().includes(q) ||
-          p.descripcion.toLowerCase().includes(q) ||
-          (p.codigos || []).some((c) => c.toLowerCase().includes(q))
-      )
-      .slice(0, 24);
-  }, [inventario, saleSearch]);
+  const filteredCatalog = useMemo(
+    () =>
+      filterAndSortProducts(inventario, catSearch, {
+        supplier: catSupplierFilter,
+        onlyMissing: catOnlyMissing,
+      }),
+    [inventario, catSearch, catSupplierFilter, catOnlyMissing]
+  );
+
+  const filteredSaleCatalog = useMemo(
+    () => filterAndSortProducts(inventario, saleSearch).slice(0, 24),
+    [inventario, saleSearch]
+  );
 
   return (
     <div className="space-y-5">
@@ -1082,6 +1222,17 @@ export const PosModule: React.FC<PosModuleProps> = ({
                     className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
                   />
                 </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiModalTab('chat');
+                    setAiModalOpen(true);
+                  }}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  <span>Consulta IA</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setQuickItemOpen(true)}
@@ -1157,44 +1308,123 @@ export const PosModule: React.FC<PosModuleProps> = ({
                 {cart.length === 0 ? (
                   <p className="py-8 text-center text-xs text-slate-500">Escanea o selecciona artículos.</p>
                 ) : (
-                  cart.map((line, idx) => (
-                    <div
-                      key={`${line.codigo}-${idx}`}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-xs font-semibold text-slate-900 dark:text-white">
-                          {line.descripcion}
+                  cart.map((line, idx) => {
+                    const sourceProd = inventario.find((p) => p.codigo === line.codigo);
+                    const levels = sourceProd ? getProductPriceLevels(sourceProd) : [];
+                    return (
+                      <div
+                        key={`${line.codigo}-${idx}`}
+                        className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <button
+                              type="button"
+                              onClick={() => sourceProd && setChartProduct(sourceProd)}
+                              className="truncate text-left text-xs font-semibold text-slate-900 hover:text-blue-600 dark:text-white dark:hover:text-blue-400"
+                              title="Ver gráficas del producto"
+                            >
+                              {line.descripcion}
+                            </button>
+                            <div className="font-mono text-[11px] text-slate-500 tabular-nums">
+                              {line.codigo} · Base ${(line.precio_base ?? line.precio_venta).toFixed(2)}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="number"
+                              min="0.01"
+                              step="any"
+                              value={line.cantidad}
+                              onChange={(e) => {
+                                const val = Math.max(0.01, Number(e.target.value || 1));
+                                setCart((prev) => prev.map((it, i) => (i === idx ? { ...it, cantidad: val } : it)));
+                              }}
+                              className="h-8 w-14 rounded-lg border border-slate-200 bg-white px-1.5 text-center font-mono text-xs font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                              title="Cantidad"
+                            />
+                            <span className="w-16 text-right font-mono text-xs font-bold text-slate-900 tabular-nums dark:text-white">
+                              ${(line.cantidad * line.precio_venta).toFixed(2)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setCart((prev) => prev.filter((_, i) => i !== idx))}
+                              className="flex h-8 w-8 items-center justify-center rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </div>
-                        <div className="font-mono text-[11px] text-slate-500 tabular-nums">
-                          ${line.precio_venta.toFixed(2)} c/u
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {levels.map((lv) => {
+                            const unconfigured = lv.level > 1 && lv.value <= 0;
+                            return (
+                              <button
+                                key={lv.level}
+                                type="button"
+                                onClick={() => applyLinePriceTier(idx, lv.level)}
+                                className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-bold transition-colors ${
+                                  (line.precio_nivel || 1) === lv.level
+                                    ? 'bg-blue-600 text-white'
+                                    : unconfigured
+                                    ? 'border border-dashed border-slate-200 bg-white text-slate-400 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-500'
+                                    : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                                }`}
+                                title={
+                                  unconfigured
+                                    ? `Precio ${lv.level}: sin configurar (usa Precio 1)`
+                                    : `Precio ${lv.level}: $${lv.value.toFixed(2)}`
+                                }
+                              >
+                                {lv.label} ${lv.value.toFixed(2)}
+                              </button>
+                            );
+                          })}
+                          <label className="inline-flex items-center gap-1 text-[10px] text-slate-500">
+                            <span>$</span>
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={line.precio_venta}
+                              onChange={(e) => applyLineManualPrice(idx, Number(e.target.value))}
+                              className="h-7 w-20 rounded border border-slate-200 bg-white px-1.5 font-mono text-[11px] font-bold text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                              title="Precio manual"
+                            />
+                          </label>
+                          <label className="inline-flex items-center gap-1 text-[10px] text-slate-500">
+                            <span>%</span>
+                            <input
+                              type="number"
+                              step="any"
+                              value={line.ajuste_porcentaje ?? 0}
+                              onChange={(e) => applyLinePercentAdjust(idx, Number(e.target.value))}
+                              className="h-7 w-14 rounded border border-slate-200 bg-white px-1.5 font-mono text-[11px] text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                              title="Descuento (-) o Aumento (+)"
+                            />
+                          </label>
+                          <div className="inline-flex items-center gap-0.5">
+                            {[-10, -5, 5, 10].map((pct) => (
+                              <button
+                                key={pct}
+                                type="button"
+                                onClick={() => applyLinePercentAdjust(idx, pct)}
+                                className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold transition-colors ${
+                                  pct < 0
+                                    ? 'bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-300'
+                                    : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                }`}
+                                title={`Aplicar ${pct > 0 ? '+' : ''}${pct}% sobre Precio Base`}
+                              >
+                                {pct > 0 ? `+${pct}%` : `${pct}%`}
+                              </button>
+                            ))}
+                          </div>
                         </div>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          type="number"
-                          min="0.01"
-                          step="any"
-                          value={line.cantidad}
-                          onChange={(e) => {
-                            const val = Math.max(0.01, Number(e.target.value || 1));
-                            setCart((prev) => prev.map((it, i) => (i === idx ? { ...it, cantidad: val } : it)));
-                          }}
-                          className="h-9 w-16 rounded-lg border border-slate-200 bg-white px-2 text-center font-mono text-xs font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-900"
-                        />
-                        <span className="w-16 text-right font-mono text-xs font-bold text-slate-900 tabular-nums dark:text-white">
-                          ${(line.cantidad * line.precio_venta).toFixed(2)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setCart((prev) => prev.filter((_, i) => i !== idx))}
-                          className="flex h-9 w-9 items-center justify-center rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
 
@@ -1342,17 +1572,62 @@ export const PosModule: React.FC<PosModuleProps> = ({
           ========================================== */}
       {activeTab === 'catalogo' && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
             <div className="relative flex-1 min-w-[200px]">
               <Search className="pointer-events-none absolute left-3 top-3.5 h-4 w-4 text-slate-400" />
               <input
                 type="text"
                 value={catSearch}
                 onChange={(e) => setCatSearch(e.target.value)}
-                placeholder="Buscar en catálogo..."
+                placeholder="Buscar código primero, luego descripción..."
                 className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 text-sm dark:border-slate-700 dark:bg-slate-950"
               />
             </div>
+            <select
+              value={catSupplierFilter}
+              onChange={(e) => setCatSupplierFilter(e.target.value)}
+              className="min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+            >
+              <option value="todos">Todos los proveedores</option>
+              {allKnownSuppliers.map((sup) => (
+                <option key={sup} value={sup}>
+                  {sup}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => setCatOnlyMissing((m) => !m)}
+              className={`min-h-[44px] rounded-xl border px-3.5 text-xs font-bold transition-colors ${
+                catOnlyMissing
+                  ? 'border-red-500 bg-red-600 text-white'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+              }`}
+            >
+              {catOnlyMissing ? 'Solo Faltantes (0) ✓' : 'Faltantes (Stock 0)'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAiModalTab('chat');
+                setAiModalOpen(true);
+              }}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-3.5 text-xs font-bold text-indigo-700 hover:bg-indigo-500/20 dark:text-indigo-300"
+            >
+              <Sparkles className="h-4 w-4" />
+              <span>Chat IA</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAiModalTab('import');
+                setAiModalOpen(true);
+              }}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 text-xs font-bold text-white hover:bg-indigo-700"
+            >
+              <Sparkles className="h-4 w-4" />
+              <span>Importar IA</span>
+            </button>
             <button
               type="button"
               onClick={openNewProduct}
@@ -1364,12 +1639,12 @@ export const PosModule: React.FC<PosModuleProps> = ({
           </div>
 
           <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-            <table className="w-full min-w-[700px] text-left text-sm">
+            <table className="w-full min-w-[780px] text-left text-sm">
               <thead className="border-b border-slate-200 bg-slate-50 text-xs uppercase text-slate-500 dark:border-slate-800 dark:bg-slate-950">
                 <tr>
                   <th className="px-4 py-3">Código</th>
                   <th className="px-4 py-3">Descripción</th>
-                  <th className="px-4 py-3">Categoría</th>
+                  <th className="px-4 py-3">Proveedor(es)</th>
                   <th className="px-4 py-3 text-right">Costo Neto</th>
                   <th className="px-4 py-3 text-right">Precio 1</th>
                   <th className="px-4 py-3 text-right">Stock</th>
@@ -1377,43 +1652,79 @@ export const PosModule: React.FC<PosModuleProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {filteredCatalog.map((p) => (
-                  <tr key={p.codigo} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-4 py-3 font-mono text-xs font-semibold tabular-nums">{p.codigo}</td>
-                    <td className="px-4 py-3">
-                      <div className="font-medium text-slate-900 dark:text-white">{p.descripcion}</div>
-                      <div className="text-[11px] text-slate-500">{p.unidad} · IVA {p.impuestos}%</div>
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
-                      {p.departamento} / {p.categoria}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums">${(p.costo_neto || 0).toFixed(2)}</td>
-                    <td className="px-4 py-3 text-right font-mono font-bold text-emerald-600 tabular-nums dark:text-emerald-400">
-                      ${(p.precio_1 || 0).toFixed(2)}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums">
-                      {p.control_inventario === false ? '∞' : p.stock}
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <div className="inline-flex gap-1">
+                {filteredCatalog.map((p) => {
+                  const sups = getProductSuppliers(p);
+                  return (
+                    <tr key={p.codigo} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-4 py-3 font-mono text-xs font-semibold tabular-nums">
                         <button
                           type="button"
-                          onClick={() => openEditProduct(p)}
-                          className="flex h-9 w-9 items-center justify-center rounded-lg text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/30"
+                          onClick={() => setChartProduct(p)}
+                          className="text-blue-600 hover:underline dark:text-blue-400"
+                          title="Ver gráficas de compra y venta"
                         >
-                          <Edit3 className="h-4 w-4" />
+                          {p.codigo}
                         </button>
+                      </td>
+                      <td className="px-4 py-3">
                         <button
                           type="button"
-                          onClick={() => deleteProduct(p.codigo)}
-                          className="flex h-9 w-9 items-center justify-center rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30"
+                          onClick={() => setChartProduct(p)}
+                          className="text-left font-medium text-slate-900 hover:text-blue-600 dark:text-white dark:hover:text-blue-400"
                         >
-                          <Trash2 className="h-4 w-4" />
+                          {p.descripcion}
                         </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                        <div className="text-[11px] text-slate-500">
+                          {p.unidad} · IVA {p.impuestos}% · {p.departamento} / {p.categoria}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
+                        {sups.length > 0 ? sups.join(', ') : '—'}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono tabular-nums">
+                        ${(p.costo_neto || 0).toFixed(2)}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono font-bold text-emerald-600 tabular-nums dark:text-emerald-400">
+                        ${(p.precio_1 || 0).toFixed(2)}
+                      </td>
+                      <td
+                        className={`px-4 py-3 text-right font-mono font-bold tabular-nums ${
+                          p.control_inventario !== false && p.stock <= 0
+                            ? 'text-red-600 dark:text-red-400'
+                            : ''
+                        }`}
+                      >
+                        {p.control_inventario === false ? '∞' : p.stock}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setChartProduct(p)}
+                            title="Gráficas e historial"
+                            className="flex h-9 w-9 items-center justify-center rounded-lg text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/30"
+                          >
+                            <BarChart3 className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditProduct(p)}
+                            className="flex h-9 w-9 items-center justify-center rounded-lg text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/30"
+                          >
+                            <Edit3 className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteProduct(p.codigo)}
+                            className="flex h-9 w-9 items-center justify-center rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1856,42 +2167,82 @@ export const PosModule: React.FC<PosModuleProps> = ({
                 </button>
               ))}
             </div>
-            <div className="flex gap-1.5">
-              {(['ventas', 'cotizaciones', 'compras'] as const).map((v) => (
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { key: 'ventas', label: 'Ventas' },
+                  { key: 'cotizaciones', label: 'Cotizaciones' },
+                  { key: 'compras', label: 'Compras' },
+                  { key: 'movimientos', label: 'Movimientos' },
+                  { key: 'faltantes', label: 'Faltantes (0)' },
+                ] as const
+              ).map((v) => (
                 <button
-                  key={v}
+                  key={v.key}
                   type="button"
-                  onClick={() => setConsSubView(v)}
-                  className={`min-h-[38px] rounded-xl px-3 text-xs font-semibold capitalize ${
-                    consSubView === v
-                      ? 'bg-emerald-600 text-white'
+                  onClick={() => setConsSubView(v.key)}
+                  className={`min-h-[38px] rounded-xl px-3 text-xs font-semibold ${
+                    consSubView === v.key
+                      ? v.key === 'faltantes'
+                        ? 'bg-red-600 text-white'
+                        : 'bg-emerald-600 text-white'
                       : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
                   }`}
                 >
-                  {v}
+                  {v.label}
                 </button>
               ))}
             </div>
+            <select
+              value={consSupplierFilter}
+              onChange={(e) => setConsSupplierFilter(e.target.value)}
+              className="min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+            >
+              <option value="todos">Todos los proveedores</option>
+              {allKnownSuppliers.map((sup) => (
+                <option key={sup} value={sup}>
+                  {sup}
+                </option>
+              ))}
+            </select>
             <input
               type="text"
-              placeholder="Filtrar por folio, cliente o proveedor..."
+              placeholder="Buscar código, descripción, folio, cliente o proveedor..."
               value={consSearch}
               onChange={(e) => setConsSearch(e.target.value)}
               className="min-h-[40px] flex-1 min-w-[200px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
             />
+            <button
+              type="button"
+              onClick={() => {
+                setAiModalTab('chat');
+                setAiModalOpen(true);
+              }}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-indigo-600 px-3 text-xs font-bold text-white hover:bg-indigo-700"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>Chat IA</span>
+            </button>
           </div>
 
           {consSubView === 'ventas' && (
             <div className="space-y-2">
               {[...ventas]
                 .reverse()
-                .filter(
-                  (v) =>
-                    matchesPeriod(v.fecha_registro) &&
-                    (!consSearch.trim() ||
-                      String(v.id).includes(consSearch) ||
-                      v.cliente.toLowerCase().includes(consSearch.toLowerCase()))
-                )
+                .filter((v) => {
+                  if (!matchesPeriod(v.fecha_registro)) return false;
+                  const q = consSearch.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    String(v.id).includes(q) ||
+                    v.cliente.toLowerCase().includes(q) ||
+                    (v.productos || []).some(
+                      (p) =>
+                        (p.codigo || '').toLowerCase().includes(q) ||
+                        (p.descripcion || '').toLowerCase().includes(q)
+                    )
+                  );
+                })
                 .map((v) => (
                   <div
                     key={v.id}
@@ -1932,7 +2283,16 @@ export const PosModule: React.FC<PosModuleProps> = ({
             <div className="space-y-2">
               {[...cotizaciones]
                 .reverse()
-                .filter((q) => matchesPeriod(q.fecha_registro))
+                .filter((q) => {
+                  if (!matchesPeriod(q.fecha_registro)) return false;
+                  const term = consSearch.trim().toLowerCase();
+                  if (!term) return true;
+                  return (
+                    String(q.id).includes(term) ||
+                    q.cliente.toLowerCase().includes(term) ||
+                    (q.productos || []).some((p) => (p.descripcion || '').toLowerCase().includes(term))
+                  );
+                })
                 .map((q) => (
                   <div
                     key={q.id}
@@ -1988,7 +2348,27 @@ export const PosModule: React.FC<PosModuleProps> = ({
             <div className="space-y-2">
               {[...compras]
                 .reverse()
-                .filter((c) => matchesPeriod(c.fecha_registro))
+                .filter((c) => {
+                  if (!matchesPeriod(c.fecha_registro)) return false;
+                  if (
+                    consSupplierFilter !== 'todos' &&
+                    (c.proveedor || '').toLowerCase() !== consSupplierFilter.toLowerCase()
+                  ) {
+                    return false;
+                  }
+                  const q = consSearch.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    String(c.id).includes(q) ||
+                    (c.proveedor || '').toLowerCase().includes(q) ||
+                    (c.folio_factura || '').toLowerCase().includes(q) ||
+                    (c.productos || []).some(
+                      (p) =>
+                        (p.codigo || '').toLowerCase().includes(q) ||
+                        (p.descripcion || '').toLowerCase().includes(q)
+                    )
+                  );
+                })
                 .map((c) => (
                   <div
                     key={c.id}
@@ -2018,6 +2398,171 @@ export const PosModule: React.FC<PosModuleProps> = ({
                 ))}
             </div>
           )}
+
+          {consSubView === 'movimientos' && (
+            <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+              {(() => {
+                const filteredMovs = [...movimientosInventario]
+                  .reverse()
+                  .filter((m) => {
+                    if (!matchesPeriod(m.fecha_hora)) return false;
+                    if (
+                      consSupplierFilter !== 'todos' &&
+                      (m.proveedor || '').toLowerCase() !== consSupplierFilter.toLowerCase()
+                    ) {
+                      return false;
+                    }
+                    const q = consSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      (m.codigo || '').toLowerCase().includes(q) ||
+                      (m.descripcion || '').toLowerCase().includes(q) ||
+                      (m.proveedor || '').toLowerCase().includes(q) ||
+                      (m.referencia || '').toLowerCase().includes(q) ||
+                      (m.tipo || '').toLowerCase().includes(q) ||
+                      (m.usuario || '').toLowerCase().includes(q)
+                    );
+                  });
+
+                if (filteredMovs.length === 0) {
+                  return (
+                    <p className="py-10 text-center text-xs text-slate-500">
+                      No hay movimientos de inventario que coincidan con los filtros seleccionados.
+                    </p>
+                  );
+                }
+
+                return (
+                  <table className="w-full min-w-[700px] text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                        <th className="py-2 pr-3">Fecha</th>
+                        <th className="py-2 pr-3">Código</th>
+                        <th className="py-2 pr-3">Producto</th>
+                        <th className="py-2 pr-3">Tipo</th>
+                        <th className="py-2 pr-3">Proveedor</th>
+                        <th className="py-2 pr-3 text-right">Cant.</th>
+                        <th className="py-2 pr-3 text-right">Costo</th>
+                        <th className="py-2">Referencia / Usuario</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                      {filteredMovs.slice(0, 200).map((m) => (
+                        <tr key={m.id}>
+                          <td className="py-2 pr-3 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                            {m.fecha_hora}
+                          </td>
+                          <td className="py-2 pr-3 font-mono font-bold text-blue-600 dark:text-blue-400">
+                            {m.codigo}
+                          </td>
+                          <td className="py-2 pr-3 text-slate-900 dark:text-white">{m.descripcion}</td>
+                          <td className="py-2 pr-3 font-semibold text-slate-700 dark:text-slate-300">
+                            {m.tipo}
+                          </td>
+                          <td className="py-2 pr-3 font-semibold text-indigo-600 dark:text-indigo-400">
+                            {m.proveedor || '—'}
+                          </td>
+                          <td
+                            className={`py-2 pr-3 text-right font-mono font-bold tabular-nums ${
+                              m.cantidad >= 0
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-red-600 dark:text-red-400'
+                            }`}
+                          >
+                            {m.cantidad >= 0 ? `+${m.cantidad}` : m.cantidad}
+                          </td>
+                          <td className="py-2 pr-3 text-right font-mono tabular-nums">
+                            {m.costo_unitario ? `$${Number(m.costo_unitario).toFixed(2)}` : '—'}
+                          </td>
+                          <td className="py-2 text-slate-500">
+                            {m.referencia ? `${m.referencia} · ${m.usuario}` : m.usuario}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                );
+              })()}
+            </div>
+          )}
+
+          {consSubView === 'faltantes' && (
+            <div className="space-y-2">
+              {(() => {
+                const missingList = filterAndSortProducts(inventario, consSearch, {
+                  supplier: consSupplierFilter,
+                  onlyMissing: true,
+                });
+                if (missingList.length === 0) {
+                  return (
+                    <div className="rounded-2xl border border-slate-200 bg-white py-10 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900">
+                      No hay productos faltantes (stock en 0) para los filtros seleccionados.
+                    </div>
+                  );
+                }
+                return missingList.map((prod) => {
+                  const sups = getProductSuppliers(prod);
+                  return (
+                    <div
+                      key={prod.codigo}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-200/80 bg-white p-4 dark:border-red-900/50 dark:bg-slate-900"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs font-bold text-blue-600 dark:text-blue-400">
+                            {prod.codigo}
+                          </span>
+                          <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                            {prod.descripcion}
+                          </span>
+                          <span className="rounded bg-red-500/15 px-2 py-0.5 font-mono text-[11px] font-bold text-red-600 dark:text-red-400">
+                            Stock: {prod.stock} {prod.unidad}
+                          </span>
+                        </div>
+                        <div className="mt-1 text-xs text-slate-500">
+                          Proveedores: {sups.length > 0 ? sups.join(' · ') : 'Sin proveedor asignado'}
+                          {prod.costo_neto ? ` · Últ. costo: $${Number(prod.costo_neto).toFixed(2)}` : ''}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setChartProduct(prod)}
+                          className="min-h-[38px] rounded-xl border border-slate-200 px-3 text-xs font-semibold hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                        >
+                          Gráficas / Historial
+                        </button>
+                        {canInvPur && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPurItems((prev) => {
+                                if (prev.some((i) => i.codigo === prod.codigo)) return prev;
+                                return [
+                                  ...prev,
+                                  {
+                                    codigo: prod.codigo,
+                                    descripcion: prod.descripcion,
+                                    cantidad: 1,
+                                    precio_compra: prod.costo_neto || 0,
+                                  },
+                                ];
+                              });
+                              if (sups[0]) setPurSupplier(sups[0]);
+                              setActiveTab('compras');
+                            }}
+                            className="min-h-[38px] rounded-xl bg-amber-600 px-3 text-xs font-bold text-white hover:bg-amber-700"
+                          >
+                            + Pedir Compra
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+          )}
         </div>
       )}
 
@@ -2045,13 +2590,7 @@ export const PosModule: React.FC<PosModuleProps> = ({
               className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm dark:border-slate-700 dark:bg-slate-950"
             />
             <div className="max-h-72 space-y-2 overflow-y-auto">
-              {inventario
-                .filter(
-                  (p) =>
-                    !quoteSearch.trim() ||
-                    p.descripcion.toLowerCase().includes(quoteSearch.toLowerCase()) ||
-                    p.codigo.toLowerCase().includes(quoteSearch.toLowerCase())
-                )
+              {filterAndSortProducts(inventario, quoteSearch)
                 .slice(0, 15)
                 .map((p) => (
                   <button
@@ -2063,10 +2602,15 @@ export const PosModule: React.FC<PosModuleProps> = ({
                         { descripcion: p.descripcion, cantidad: 1, precio_venta: p.precio_1 || 0 },
                       ])
                     }
-                    className="flex min-h-[44px] w-full items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-left text-xs hover:border-blue-500 dark:border-slate-800 dark:bg-slate-950"
+                    className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-left text-xs hover:border-blue-500 dark:border-slate-800 dark:bg-slate-950"
                   >
-                    <span className="font-medium text-slate-900 dark:text-white">{p.descripcion}</span>
-                    <span className="font-mono font-bold text-emerald-600 tabular-nums">
+                    <span className="truncate font-medium text-slate-900 dark:text-white">
+                      <span className="mr-1.5 font-mono text-[11px] font-bold text-blue-600 dark:text-blue-400">
+                        {p.codigo}
+                      </span>
+                      {p.descripcion}
+                    </span>
+                    <span className="shrink-0 font-mono font-bold text-emerald-600 tabular-nums">
                       ${(p.precio_1 || 0).toFixed(2)}
                     </span>
                   </button>
@@ -2276,13 +2820,7 @@ export const PosModule: React.FC<PosModuleProps> = ({
               className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
             />
             <div className="max-h-40 space-y-1.5 overflow-y-auto">
-              {inventario
-                .filter(
-                  (p) =>
-                    !purSearch.trim() ||
-                    p.descripcion.toLowerCase().includes(purSearch.toLowerCase()) ||
-                    p.codigo.toLowerCase().includes(purSearch.toLowerCase())
-                )
+              {filterAndSortProducts(inventario, purSearch)
                 .slice(0, 10)
                 .map((p) => (
                   <button
@@ -2299,10 +2837,17 @@ export const PosModule: React.FC<PosModuleProps> = ({
                         },
                       ])
                     }
-                    className="flex min-h-[40px] w-full items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs hover:border-blue-500 dark:border-slate-800 dark:bg-slate-950"
+                    className="flex min-h-[40px] w-full items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 text-left text-xs hover:border-blue-500 dark:border-slate-800 dark:bg-slate-950"
                   >
-                    <span>{p.descripcion}</span>
-                    <span className="font-mono text-slate-500">${(p.costo_neto || 0).toFixed(2)}</span>
+                    <span className="truncate">
+                      <span className="mr-1.5 font-mono text-[11px] font-bold text-blue-600 dark:text-blue-400">
+                        {p.codigo}
+                      </span>
+                      {p.descripcion}
+                    </span>
+                    <span className="shrink-0 font-mono text-slate-500">
+                      ${(p.costo_neto || 0).toFixed(2)}
+                    </span>
                   </button>
                 ))}
             </div>
@@ -2937,6 +3482,114 @@ export const PosModule: React.FC<PosModuleProps> = ({
               </div>
             </div>
 
+            {/* IA Especificaciones desde Internet */}
+            <div className="mt-3 space-y-2.5 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3.5 dark:border-indigo-900/50 dark:bg-indigo-950/20">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300">
+                  <Sparkles className="h-4 w-4" />
+                  <span>Ficha Técnica / Compatibilidad / Medidas (IA)</span>
+                </span>
+                <button
+                  type="button"
+                  disabled={enrichingAi}
+                  onClick={() => void handleEnrichProductAi()}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-[11px] font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>{enrichingAi ? 'Buscando en internet...' : 'Llenar con IA (Internet)'}</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <textarea
+                  rows={2}
+                  value={pCompat}
+                  onChange={(e) => setPCompat(e.target.value)}
+                  placeholder="Compatibilidad (modelos, años, versiones)..."
+                  className="rounded-lg border border-slate-200 bg-white p-2 text-xs dark:border-slate-700 dark:bg-slate-900"
+                />
+                <textarea
+                  rows={2}
+                  value={pMedidas}
+                  onChange={(e) => setPMedidas(e.target.value)}
+                  placeholder="Medidas, peso, dimensiones..."
+                  className="rounded-lg border border-slate-200 bg-white p-2 text-xs dark:border-slate-700 dark:bg-slate-900"
+                />
+              </div>
+              <textarea
+                rows={2}
+                value={pTechSpecs}
+                onChange={(e) => setPTechSpecs(e.target.value)}
+                placeholder="Especificaciones / información técnica adicional para clientes..."
+                className="w-full rounded-lg border border-slate-200 bg-white p-2 text-xs dark:border-slate-700 dark:bg-slate-900"
+              />
+              {pAiSources.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {pAiSources.map((src) => (
+                    <a
+                      key={src.url}
+                      href={src.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="max-w-[220px] truncate rounded bg-white px-2 py-0.5 text-[10px] text-blue-600 hover:underline dark:bg-slate-900 dark:text-blue-400"
+                    >
+                      {src.title || src.url}
+                    </a>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Múltiples Proveedores */}
+            <div className="mt-3 space-y-2 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+              <div className="text-xs font-semibold">Proveedores del Producto (Múltiples)</div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  list="pos-all-suppliers"
+                  placeholder="Agregar proveedor..."
+                  value={pNewSupplierText}
+                  onChange={(e) => setPNewSupplierText(e.target.value)}
+                  className="h-9 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+                <datalist id="pos-all-suppliers">
+                  {allKnownSuppliers.map((sup) => (
+                    <option key={sup} value={sup} />
+                  ))}
+                </datalist>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const clean = pNewSupplierText.trim();
+                    if (!clean) return;
+                    setPExtraSuppliers((prev) => Array.from(new Set([...prev, clean])));
+                    setPNewSupplierText('');
+                  }}
+                  className="h-9 rounded-lg bg-slate-800 px-3 text-xs font-semibold text-white"
+                >
+                  + Proveedor
+                </button>
+              </div>
+              {pExtraSuppliers.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {pExtraSuppliers.map((sup) => (
+                    <span
+                      key={sup}
+                      className="inline-flex items-center gap-1 rounded-md bg-blue-500/10 px-2 py-0.5 text-[11px] font-semibold text-blue-700 dark:text-blue-300"
+                    >
+                      {sup}
+                      <button
+                        type="button"
+                        onClick={() => setPExtraSuppliers((prev) => prev.filter((x) => x !== sup))}
+                        className="text-red-500"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {/* Photos up to 5 */}
             <div className="mt-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
               <div className="mb-2 flex items-center justify-between text-xs font-semibold">
@@ -3029,11 +3682,21 @@ export const PosModule: React.FC<PosModuleProps> = ({
                 </button>
               </div>
               {pSupCosts.map((sc, idx) => (
-                <div key={idx} className="mt-1.5 flex justify-between text-xs">
+                <div key={idx} className="mt-1.5 flex items-center justify-between gap-2 text-xs">
                   <span>{sc.prov}</span>
-                  <span className="font-mono">
-                    S/I: ${sc.costo_sin_impuesto} · C/I: ${sc.costo_con_impuesto}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono">
+                      S/I: ${sc.costo_sin_impuesto} · C/I: ${sc.costo_con_impuesto}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPSupCosts((prev) => prev.filter((_, i) => i !== idx))}
+                      className="rounded p-1 text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30"
+                      title="Quitar costo de proveedor"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -3644,6 +4307,12 @@ export const PosModule: React.FC<PosModuleProps> = ({
               <span>TOTAL</span>
               <span>${printedSale.total.toFixed(2)}</span>
             </div>
+            {printedSale.comentario && (
+              <div className="mt-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 p-2 text-xs text-slate-700">
+                <span className="font-bold">Comentario: </span>
+                <span className="whitespace-pre-wrap">{printedSale.comentario}</span>
+              </div>
+            )}
             <div className="mt-4 flex gap-2 no-print">
               <button
                 type="button"
@@ -3663,6 +4332,28 @@ export const PosModule: React.FC<PosModuleProps> = ({
           </div>
         </div>
       )}
+
+      <ProductChartsModal
+        open={Boolean(chartProduct)}
+        product={chartProduct}
+        ventas={ventas}
+        movimientos={movimientosInventario}
+        onEditProduct={(p) => {
+          setChartProduct(null);
+          openEditProduct(p);
+        }}
+        onClose={() => setChartProduct(null)}
+      />
+
+      <AiProductToolsModal
+        open={aiModalOpen}
+        initialTab={aiModalTab}
+        onImported={(nextInv) =>
+          onLocalBootstrapUpdate?.((prev) => ({ ...prev, inventario: nextInv }))
+        }
+        onClose={() => setAiModalOpen(false)}
+        notify={notify}
+      />
 
       {printedQuote && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">

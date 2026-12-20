@@ -1,5 +1,49 @@
 export type UserRole = 'creador' | 'admin' | 'usuario/ventas' | 'user';
 
+export type DashboardLayoutId =
+  | 'clasico'
+  | 'ejecutivo'
+  | 'comando'
+  | 'operativo'
+  | 'analitico'
+  | 'compacto'
+  | 'tarjetas';
+
+export type ColorThemeId =
+  | 'corporativo'
+  | 'esmeralda'
+  | 'oceano'
+  | 'amatista'
+  | 'ambar'
+  | 'rubi'
+  | 'grafito'
+  | 'coral'
+  | 'indigo'
+  | 'menta';
+
+export type SeasonalThemeId =
+  | 'auto'
+  | 'none'
+  | 'patrias'
+  | 'muertos'
+  | 'revolucion'
+  | 'navidad'
+  | 'anio_nuevo'
+  | 'reyes'
+  | 'amor'
+  | 'primavera'
+  | 'nino'
+  | 'madres';
+
+export interface GlobalUiConfig {
+  dashboardLayout: DashboardLayoutId;
+  globalColorTheme?: ColorThemeId | '';
+  forceGlobalColorTheme?: boolean;
+  seasonalMode: SeasonalThemeId;
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
 export type RentActivityMode = 'tienda' | 'restaurante' | 'gimnasio' | 'ambas' | 'personalizada';
 
 export interface ActivityBilling {
@@ -47,8 +91,22 @@ export interface CustomSoundEntry {
   filename?: string;
 }
 
+export interface CustomThemePalette {
+  enabled: boolean;
+  accent: string;
+  bg: string;
+  panel: string;
+  card?: string;
+  radius?: 'sharp' | 'rounded' | 'pill';
+}
+
 export interface UserPreferences {
   tema?: 'dark' | 'light';
+  color_theme?: ColorThemeId;
+  custom_theme?: CustomThemePalette;
+  usar_colores_festivos?: boolean;
+  chat_docked?: boolean;
+  chat_style?: 'clasico' | 'moderno' | 'burbujas' | 'compacto';
   layout?: 'layout-left' | 'layout-right' | 'layout-bottom';
   chat_size?: number;
   chat_snd?: string;
@@ -59,13 +117,21 @@ export interface UserPreferences {
   calendar_sound?: string; // catalog id or 'custom:calendar'
   chat_sound?: string; // catalog id or 'custom:chat'
   custom_sounds?: Record<string, CustomSoundEntry>;
+  tutorial_seen?: boolean;
 }
 
 export interface PostItNote {
   id: string;
+  clientTxId?: string;
   asunto: string;
   info: string;
+  descripcion?: string;
   fecha: string;
+  creado_por?: string;
+  origen_ia?: boolean;
+  realizado?: boolean;
+  color?: string;
+  tipo?: 'postit' | 'tarea';
 }
 
 export interface PublicUser {
@@ -114,6 +180,7 @@ export interface SystemConfig {
 
 export interface AlertItem {
   id: string;
+  clientTxId?: string;
   emisor: string;
   destinatarios: string[];
   asunto: string;
@@ -122,6 +189,8 @@ export interface AlertItem {
   adjunto?: string;
   hora: string;
   fecha_creacion: string;
+  fecha_limite?: string;
+  origen_ia?: boolean;
   aceptado_por: string | null;
   hora_aceptado?: string;
   fecha_aceptado?: string;
@@ -139,22 +208,52 @@ export interface CustomAlertButton {
   sonido?: string;
 }
 
+export interface ChatAiActionSummary {
+  id: string;
+  kind: 'task' | 'postit' | 'calendar' | 'gym_routine' | 'gym_schedule';
+  title: string;
+  targetUsers: string[];
+  createdBy: string;
+  when?: string;
+  privateOnly: boolean;
+}
+
+export interface ChatReplyRef {
+  id: string;
+  emisor: string;
+  mensaje: string;
+  tipo?: 'text' | 'audio' | 'image' | 'file';
+}
+
 export interface ChatMessage {
   id: string;
+  clientTxId?: string;
   ts: number;
   emisor: string;
   destino: string;
   mensaje: string;
-  tipo: 'text' | 'audio';
+  tipo: 'text' | 'audio' | 'image' | 'file';
   audioUrl?: string;
+  fileUrl?: string;
+  fileName?: string;
+  fileMime?: string;
+  replyTo?: ChatReplyRef;
+  reactions?: Record<string, string[]>;
+  editedAt?: string;
+  deletedForAll?: boolean;
+  pinned?: boolean;
+  forwarded?: boolean;
   hora: string;
   fecha: string;
   leido: boolean;
   oculto_para: string[];
+  aiActions?: ChatAiActionSummary[];
+  pending?: boolean;
 }
 
 export interface CalendarEvent {
   id: string;
+  clientTxId?: string;
   fecha_hora: string;
   descripcion: string;
   usuarios_asignados: string[];
@@ -162,6 +261,8 @@ export interface CalendarEvent {
   creado_por: string;
   sonido?: string;
   notificado?: boolean;
+  origen_ia?: boolean;
+  rutina_id?: string;
 }
 
 export interface StorageFileItem {
@@ -178,6 +279,8 @@ export interface StorageFolder {
   id: string;
   nombre: string;
   descripcion: string;
+  privada?: boolean;
+  propietario?: string;
   archivos: StorageFileItem[];
 }
 
@@ -187,18 +290,49 @@ export interface SupplierCost {
   costo_con_impuesto: number;
 }
 
+export interface ProductPriceHistoryEntry {
+  fecha: string;
+  costo: number;
+  proveedor?: string;
+  cantidad?: number;
+}
+
+export interface ProductAiSource {
+  url: string;
+  title?: string;
+}
+
+export interface InventoryMovement {
+  id: string;
+  fecha_hora: string;
+  codigo: string;
+  descripcion: string;
+  tipo: 'Entrada' | 'Salida' | 'Ajuste' | 'Compra' | 'Venta' | 'Devolución' | 'Importación';
+  cantidad: number;
+  costo_unitario?: number;
+  proveedor?: string;
+  usuario: string;
+  referencia?: string;
+}
+
 export interface ProductItem {
   codigo: string;
   codigos: string[];
   fotos: string[];
   descripcion: string;
   caracteristicas?: string;
+  compatibilidad?: string;
+  medidas?: string;
+  especificaciones?: string;
+  fuentes_ia?: ProductAiSource[];
   departamento: string;
   categoria: string;
   unidad: string;
   control_inventario: boolean;
   impuestos: number;
+  proveedores?: string[];
   proveedores_costos: SupplierCost[];
+  historial_precios_compra?: ProductPriceHistoryEntry[];
   costo_neto: number;
   precios: number[];
   precios_con_impuesto: number[];
@@ -235,6 +369,9 @@ export interface SaleLineItem {
   cantidad: number;
   precio_venta: number;
   precio_compra: number;
+  precio_nivel?: number;
+  precio_base?: number;
+  ajuste_porcentaje?: number;
   fotos?: string[];
   devuelta?: number;
 }
@@ -488,6 +625,7 @@ export interface BootstrapData {
   caja: CashMovement[];
   cotizaciones: QuoteRecord[];
   cuentasClientes: AccountLedgerEntry[];
+  movimientosInventario?: InventoryMovement[];
   cuentasEmp: AccountLedgerEntry[];
   contabilidad: AccountingExpense[];
   auditoria: AuditEntry[];
@@ -499,6 +637,26 @@ export interface BootstrapData {
   gymPromos?: GymPromotion[];
   gymRoutines?: GymRoutine[];
   gymVisits?: GymVisitRecord[];
+  globalUi?: GlobalUiConfig;
+}
+
+export interface StorageBreakdownCategory {
+  key: 'archivos' | 'chat' | 'productos' | 'ventas' | 'alertas' | 'otros';
+  label: string;
+  bytes: number;
+  items: number;
+  byDate: Array<{ date: string; bytes: number; items: number }>;
+}
+
+export interface StorageSummary {
+  usedBytes: number;
+  quotaBytes: number;
+  freeBytes: number;
+  usedPercent: number;
+  unlimited: boolean;
+  diskTotalBytes?: number;
+  diskFreeBytes?: number;
+  categories: StorageBreakdownCategory[];
 }
 
 export type ModuleKey =
@@ -510,4 +668,5 @@ export type ModuleKey =
   | 'gimnasio'
   | 'calendario'
   | 'contabilidad'
-  | 'admin';
+  | 'admin'
+  | 'actualizaciones';

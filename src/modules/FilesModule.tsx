@@ -5,6 +5,7 @@ import {
   FileText,
   Folder,
   FolderPlus,
+  Lock,
   Search,
   Trash2,
   Upload,
@@ -14,6 +15,7 @@ import type { StorageFolder, UserRole } from '../types/erp';
 
 interface FilesModuleProps {
   companyId: string;
+  username: string;
   role: UserRole;
   folders: StorageFolder[];
   notify: (title: string, msg: string) => void;
@@ -21,6 +23,7 @@ interface FilesModuleProps {
 
 export const FilesModule: React.FC<FilesModuleProps> = ({
   companyId,
+  username,
   role,
   folders,
   notify,
@@ -32,6 +35,7 @@ export const FilesModule: React.FC<FilesModuleProps> = ({
   const [editFolderId, setEditFolderId] = useState('');
   const [folderName, setFolderName] = useState('');
   const [folderDesc, setFolderDesc] = useState('');
+  const [folderPrivate, setFolderPrivate] = useState(!isAdmin);
 
   // File upload
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -52,12 +56,14 @@ export const FilesModule: React.FC<FilesModuleProps> = ({
           id: editFolderId || undefined,
           nombre: folderName,
           descripcion: folderDesc,
+          privada: isAdmin ? folderPrivate : true,
         }),
       });
       if (!activeFolderId && updated.length > 0) setActiveFolderId(updated[0].id);
       setEditFolderId('');
       setFolderName('');
       setFolderDesc('');
+      setFolderPrivate(!isAdmin);
       notify('Almacén', 'Carpeta guardada.');
     } catch (err) {
       notify('Error', (err as Error).message);
@@ -128,34 +134,48 @@ export const FilesModule: React.FC<FilesModuleProps> = ({
           <span>Carpetas</span>
         </h2>
 
-        {isAdmin && (
-          <form
-            onSubmit={saveFolder}
-            className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950"
+        <form
+          onSubmit={saveFolder}
+          className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950"
+        >
+          <input
+            type="text"
+            required
+            value={folderName}
+            onChange={(e) => setFolderName(e.target.value)}
+            placeholder={isAdmin ? 'Nombre de carpeta' : 'Nombre de mi carpeta privada'}
+            className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-900"
+          />
+          <textarea
+            rows={2}
+            value={folderDesc}
+            onChange={(e) => setFolderDesc(e.target.value)}
+            placeholder="Descripción..."
+            className="w-full rounded-xl border border-slate-200 bg-white p-2.5 text-sm dark:border-slate-700 dark:bg-slate-900"
+          />
+          {isAdmin ? (
+            <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={folderPrivate}
+                onChange={(e) => setFolderPrivate(e.target.checked)}
+              />
+              <Lock className="h-3.5 w-3.5 text-purple-500" />
+              <span>Carpeta privada (solo visible para mí)</span>
+            </label>
+          ) : (
+            <p className="flex items-center gap-1.5 text-[11px] font-medium text-purple-600 dark:text-purple-400">
+              <Lock className="h-3.5 w-3.5" />
+              <span>Tus carpetas creadas aquí son privadas (solo tú).</span>
+            </p>
+          )}
+          <button
+            type="submit"
+            className="min-h-[42px] w-full rounded-xl bg-amber-600 text-xs font-semibold text-white hover:bg-amber-700"
           >
-            <input
-              type="text"
-              required
-              value={folderName}
-              onChange={(e) => setFolderName(e.target.value)}
-              placeholder="Nombre de carpeta"
-              className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-900"
-            />
-            <textarea
-              rows={2}
-              value={folderDesc}
-              onChange={(e) => setFolderDesc(e.target.value)}
-              placeholder="Descripción..."
-              className="w-full rounded-xl border border-slate-200 bg-white p-2.5 text-sm dark:border-slate-700 dark:bg-slate-900"
-            />
-            <button
-              type="submit"
-              className="min-h-[42px] w-full rounded-xl bg-amber-600 text-xs font-semibold text-white hover:bg-amber-700"
-            >
-              {editFolderId ? 'Guardar Cambios' : 'Crear Carpeta'}
-            </button>
-          </form>
-        )}
+            {editFolderId ? 'Guardar Cambios' : isAdmin && !folderPrivate ? 'Crear Carpeta Compartida' : 'Crear Carpeta Privada'}
+          </button>
+        </form>
 
         <div className="space-y-1.5">
           {folders.length === 0 ? (
@@ -163,6 +183,8 @@ export const FilesModule: React.FC<FilesModuleProps> = ({
           ) : (
             folders.map((f) => {
               const active = f.id === activeFolderId;
+              const isOwner = Boolean(f.propietario && f.propietario.toLowerCase() === username.toLowerCase());
+              const canManage = f.privada ? isOwner : isAdmin;
               return (
                 <div
                   key={f.id}
@@ -175,14 +197,23 @@ export const FilesModule: React.FC<FilesModuleProps> = ({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
-                      <Folder className="h-4 w-4 shrink-0 text-amber-600" />
+                      {f.privada ? (
+                        <Lock className="h-4 w-4 shrink-0 text-purple-500" />
+                      ) : (
+                        <Folder className="h-4 w-4 shrink-0 text-amber-600" />
+                      )}
                       <span className="truncate">{f.nombre}</span>
+                      {f.privada && (
+                        <span className="shrink-0 rounded bg-purple-500/15 px-1.5 py-0.5 text-[10px] font-bold text-purple-600 dark:text-purple-300">
+                          Privada
+                        </span>
+                      )}
                     </div>
                     <p className="truncate text-xs text-slate-500">
                       {f.descripcion || `${f.archivos?.length || 0} archivos`}
                     </p>
                   </div>
-                  {isAdmin && (
+                  {canManage && (
                     <div className="flex shrink-0 gap-1" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
@@ -190,6 +221,7 @@ export const FilesModule: React.FC<FilesModuleProps> = ({
                           setEditFolderId(f.id);
                           setFolderName(f.nombre);
                           setFolderDesc(f.descripcion);
+                          setFolderPrivate(Boolean(f.privada));
                         }}
                         className="flex h-9 w-9 items-center justify-center rounded-lg text-amber-600 hover:bg-amber-100 dark:hover:bg-amber-900/40"
                       >
@@ -322,7 +354,9 @@ export const FilesModule: React.FC<FilesModuleProps> = ({
                         >
                           <Download className="h-4 w-4" />
                         </a>
-                        {isAdmin && (
+                        {(activeFolder.privada
+                          ? (activeFolder.propietario || '').toLowerCase() === username.toLowerCase()
+                          : isAdmin) && (
                           <button
                             type="button"
                             onClick={() => deleteFile(activeFolder.id, f.filename)}

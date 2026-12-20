@@ -4,14 +4,18 @@ const config = {
   appId: 'com.cistek.erp',
   appName: "CISTek's ERP",
   webDir: 'dist',
-  bundledWebRuntime: false,
   android: {
     allowMixedContent: true,
+    backgroundColor: '#0f172a',
   },
   plugins: {
     LocalNotifications: {
       smallIcon: 'ic_stat_icon_config_sample',
       iconColor: '#2563eb',
+    },
+    SystemBars: {
+      insetsHandling: 'disable',
+      style: 'DARK',
     },
   },
   ...(serverUrl
@@ -23,7 +27,8 @@ const config = {
       }
     : {
         server: {
-          androidScheme: 'https',
+          androidScheme: 'http',
+          cleartext: true,
         },
       }),
 };

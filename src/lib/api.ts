@@ -1,4 +1,9 @@
-import { buildApiUrl } from './serverConnection';
+import {
+  buildApiUrl,
+  getTunnelHeaders,
+  isNativeCapacitorLocalOrigin,
+  MISSING_ANDROID_SERVER_MSG,
+} from './serverConnection';
 
 let memoryToken: string | null = null;
 let memoryCompanyToken: string | null = null;
@@ -23,6 +28,10 @@ export async function apiRequest<T>(
   url: string,
   options: RequestInit & { useCompanyToken?: boolean } = {}
 ): Promise<T> {
+  if (isNativeCapacitorLocalOrigin() && !/^https?:\/\//i.test(url)) {
+    throw new Error(MISSING_ANDROID_SERVER_MSG);
+  }
+
   const { useCompanyToken, headers, ...rest } = options;
   const token = useCompanyToken ? memoryCompanyToken : memoryToken || memoryCompanyToken;
   const mergedHeaders = new Headers(headers);
@@ -33,28 +42,56 @@ export async function apiRequest<T>(
     mergedHeaders.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(buildApiUrl(url), {
-    ...rest,
-    headers: mergedHeaders,
-  });
+  const targetUrl = buildApiUrl(url);
+  for (const [k, v] of Object.entries(getTunnelHeaders(targetUrl))) {
+    if (!mergedHeaders.has(k)) mergedHeaders.set(k, v);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      ...rest,
+      headers: mergedHeaders,
+    });
+  } catch (err) {
+    if (isNativeCapacitorLocalOrigin()) {
+      throw new Error(MISSING_ANDROID_SERVER_MSG);
+    }
+    throw err;
+  }
 
   const contentType = res.headers.get('content-type') || '';
-  const data = contentType.includes('application/json') ? await res.json() : await res.text();
+  const isJson = contentType.includes('application/json');
+  const data = isJson ? await res.json() : await res.text();
+
   if (!res.ok) {
     const errObj =
       typeof data === 'object' && data !== null
-        ? (data as { error?: string; expired?: boolean; correo?: string })
+        ? (data as { error?: string; expired?: boolean; correo?: string; needsBootstrap?: boolean })
         : {};
-    const err = new Error(errObj.error || `Error ${res.status}`) as Error & {
+    const fallbackMsg =
+      !isJson && res.status === 404
+        ? 'No se encontró el servidor CISTek ERP en la dirección configurada. Verifica la IP o URL.'
+        : `Error ${res.status}`;
+    const err = new Error(errObj.error || fallbackMsg) as Error & {
       expired?: boolean;
       correo?: string;
       status?: number;
+      needsBootstrap?: boolean;
     };
     err.expired = errObj.expired;
     err.correo = errObj.correo;
     err.status = res.status;
+    err.needsBootstrap = errObj.needsBootstrap;
     throw err;
   }
+
+  if (!isJson && typeof data === 'string' && contentType.includes('text/html')) {
+    throw new Error(
+      'El servidor respondió con una página HTML en lugar de datos API. Verifica la dirección en "Conexión Servidor en Tiempo Real".'
+    );
+  }
+
   return data as T;
 }
 

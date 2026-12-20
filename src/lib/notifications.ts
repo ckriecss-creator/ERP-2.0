@@ -26,13 +26,30 @@ let wakeLockSentinel: WakeLockSentinelLike | null = null;
 let desiredWakeLock = false;
 let channelsInitialized = false;
 let nativeNotifSeq = 100;
+let cachedAndroidPermission: NotificationPermission = 'default';
+
+export interface DesktopSettings {
+  minimizeToTray: boolean;
+  autoStart: boolean;
+  backupOnQuit: boolean;
+}
 
 declare global {
   interface Window {
     cistekDesktop?: {
       isDesktop?: boolean;
       platform?: string;
-      notifyNative?: (opts: { title: string; body: string; urgent?: boolean }) => void;
+      notifyNative?: (opts: { title: string; body: string; urgent?: boolean; durationSec?: number; silent?: boolean }) => void;
+      showNotification?: (opts: { title: string; body: string; urgent?: boolean; durationSec?: number; silent?: boolean }) => void;
+      openExternal?: (url: string) => Promise<boolean> | void;
+      getInfo?: () => Promise<{ serverUrl?: string; logPath?: string; dataDir?: string; version?: string }>;
+      retryBoot?: () => void;
+      getDesktopSettings?: () => Promise<DesktopSettings>;
+      setDesktopSettings?: (partial: Partial<DesktopSettings>) => Promise<DesktopSettings>;
+      quitApp?: (opts?: { skipBackup?: boolean }) => Promise<{ ok: boolean }>;
+      onBeforeQuitBackup?: (callback: () => void) => () => void;
+      notifyBeforeQuitDone?: () => void;
+      closeApp?: () => Promise<boolean> | void;
     };
   }
 }
@@ -134,9 +151,28 @@ export async function ensureAndroidNotificationChannels(): Promise<void> {
 }
 
 export function getNotificationPermissionState(): NotificationPermission | 'unsupported' {
-  if (isNativeAndroid()) return 'granted';
+  if (isNativeAndroid()) return cachedAndroidPermission;
   if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
   return Notification.permission;
+}
+
+export async function syncNotificationPermissionState(): Promise<NotificationPermission | 'unsupported'> {
+  if (isNativeAndroid()) {
+    try {
+      const check = await LocalNotifications.checkPermissions();
+      const mapped: NotificationPermission =
+        check.display === 'granted'
+          ? 'granted'
+          : check.display === 'denied'
+          ? 'denied'
+          : 'default';
+      cachedAndroidPermission = mapped;
+      return mapped;
+    } catch {
+      return cachedAndroidPermission;
+    }
+  }
+  return getNotificationPermissionState();
 }
 
 export async function setScreenWakeLock(enabled: boolean): Promise<boolean> {
@@ -183,24 +219,32 @@ export async function requestMobileNotificationAuthorization(
   vibrateDevice('Baja');
 
   if (isNativeAndroid()) {
+    let displayPerm: NotificationPermission = 'default';
     try {
       const check = await LocalNotifications.checkPermissions();
-      if (check.display !== 'granted') {
-        await LocalNotifications.requestPermissions();
+      const raw =
+        check.display === 'granted'
+          ? 'granted'
+          : (await LocalNotifications.requestPermissions()).display;
+      displayPerm = raw === 'granted' ? 'granted' : raw === 'denied' ? 'denied' : 'default';
+      cachedAndroidPermission = displayPerm;
+      if (displayPerm === 'granted') {
+        await ensureAndroidNotificationChannels();
       }
-      await ensureAndroidNotificationChannels();
     } catch {
-      // Ignore plugin error
+      displayPerm = cachedAndroidPermission;
     }
     const wakeLockActive = keepScreenAwake ? await setScreenWakeLock(true) : false;
-    await dispatchSystemNotification({
-      title: 'Alertas Móviles Activadas',
-      body: 'Verás mensajes, calendario y alertas en la pantalla de bloqueo.',
-      priority: 'Baja',
-      tag: 'cistek-auth-ok',
-      prefs,
-    });
-    return { permission: 'granted', wakeLockActive };
+    if (displayPerm === 'granted') {
+      await dispatchSystemNotification({
+        title: 'Alertas Móviles Activadas',
+        body: 'Verás mensajes, calendario y alertas en la pantalla de bloqueo.',
+        priority: 'Baja',
+        tag: 'cistek-auth-ok',
+        prefs,
+      });
+    }
+    return { permission: displayPerm, wakeLockActive };
   }
 
   let permission: NotificationPermission | 'unsupported' = getNotificationPermissionState();
@@ -258,10 +302,11 @@ export async function dispatchSystemNotification(opts: {
             title: opts.title,
             body: opts.body,
             channelId,
-            schedule: { at: new Date(Date.now() + 150) },
             smallIcon: 'ic_stat_icon_config_sample',
-            autoCancel: false,
+            autoCancel: priority !== 'Alta',
             ongoing: priority === 'Alta',
+            foreground: true,
+            isExactNotification: false,
             extra: { tag: opts.tag || 'cistek' },
           },
         ],
@@ -273,13 +318,17 @@ export async function dispatchSystemNotification(opts: {
   }
 
   // 2. Native Windows Desktop Electron notification bridge
+  const durationSec = Math.min(60, Math.max(3, Number(opts.prefs?.notif_duration || 10)));
   if (isElectronDesktop() && window.cistekDesktop?.notifyNative) {
     try {
       window.cistekDesktop.notifyNative({
         title: opts.title,
         body: opts.body,
         urgent: priority === 'Alta' || priority === 'calendario',
+        durationSec,
+        silent: false,
       });
+      return;
     } catch {
       // Continue to Web Notification API
     }
@@ -294,6 +343,7 @@ export async function dispatchSystemNotification(opts: {
     badge: '/pwa-192x192.png',
     tag: opts.tag || `cistek-${Date.now()}`,
     renotify: true,
+    silent: false,
     requireInteraction: priority === 'Alta' || priority === 'calendario',
     vibrate: getVibrationPattern(priority),
   };

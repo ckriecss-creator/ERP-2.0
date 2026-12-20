@@ -7,10 +7,12 @@ import {
   Cloud,
   Crown,
   Edit3,
+  HardDrive,
   ListTodo,
   Paperclip,
   Pin,
   Plus,
+  Sparkles,
   StickyNote,
   Trash2,
   Volume2,
@@ -20,10 +22,16 @@ import { apiRequest, buildUploadUrl, uploadFile } from '../lib/api';
 import { syncTransactionToCloud } from '../lib/cloudMirror';
 import { enqueueOfflineOp, isOfflineNetworkError, makeClientTxId } from '../lib/offlineSync';
 import { DEFAULT_ALERT_SOUND_ID, SOUND_CATALOG, playCatalogSound } from '../lib/soundCatalog';
+import { StorageCleanupModal, formatBytesHuman } from '../components/StorageCleanupModal';
+import { DashboardLayouts } from './DashboardLayouts';
 import type {
   AlertItem,
+  CalendarEvent,
   CustomAlertButton,
+  DashboardLayoutId,
+  ModuleKey,
   PostItNote,
+  StorageSummary,
   UserPreferences,
   UserRole,
 } from '../types/erp';
@@ -33,11 +41,16 @@ interface DashboardModuleProps {
   username: string;
   role: UserRole;
   users: Array<{ nombre: string; correo: string; role: UserRole }>;
+  onlineUsers?: string[];
   alertas: AlertItem[];
   botones: CustomAlertButton[];
   notas: PostItNote[];
+  tareasCal?: CalendarEvent[];
   prefs: UserPreferences;
+  dashboardLayout?: DashboardLayoutId;
+  onSelectModule?: (m: ModuleKey) => void;
   onLocalAlertAdd?: (al: AlertItem) => void;
+  onLocalNoteAdd?: (note: PostItNote) => void;
   notify: (title: string, msg: string) => void;
 }
 
@@ -52,11 +65,16 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
   username,
   role,
   users,
+  onlineUsers = [],
   alertas,
   botones,
   notas,
+  tareasCal = [],
   prefs,
+  dashboardLayout = 'clasico',
+  onSelectModule,
   onLocalAlertAdd,
+  onLocalNoteAdd,
   notify,
 }) => {
   const isAdmin = role === 'admin' || role === 'creador';
@@ -74,15 +92,24 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
   const [btnSound, setBtnSound] = useState(prefs.alert_sound || DEFAULT_ALERT_SOUND_ID);
 
   // Personal & Admin tasks
+  const [ownTitle, setOwnTitle] = useState('');
   const [ownDesc, setOwnDesc] = useState('');
   const [ownPri, setOwnPri] = useState<'Baja' | 'Media' | 'Alta'>('Media');
   const [adminDesc, setAdminDesc] = useState('');
   const [adminPri, setAdminPri] = useState<'Baja' | 'Media' | 'Alta'>('Media');
   const [adminFile, setAdminFile] = useState<File | null>(null);
 
-  // Post-it
+  // Post-it & editing (pending or completed)
   const [noteTitle, setNoteTitle] = useState('');
   const [noteBody, setNoteBody] = useState('');
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [editingNoteTitle, setEditingNoteTitle] = useState('');
+  const [editingNoteBody, setEditingNoteBody] = useState('');
+
+  // Storage usage visor
+  const [storageSummary, setStorageSummary] = useState<StorageSummary | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [storageModalOpen, setStorageModalOpen] = useState(false);
 
   // Operational history filter & inline edit
   const [filterMode, setFilterMode] = useState<'todas' | 'pendientes' | 'finalizadas'>('todas');
@@ -105,6 +132,22 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
       })
       .catch(() => {});
   }, []);
+
+  const fetchStorageSummary = async () => {
+    setStorageLoading(true);
+    try {
+      const data = await apiRequest<StorageSummary>('/api/storage/summary');
+      setStorageSummary(data);
+    } catch {
+      // Non-blocking widget
+    } finally {
+      setStorageLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void fetchStorageSummary();
+  }, [companyId]);
 
   const toggleRecipient = (list: string[], setList: (v: string[]) => void, value: string) => {
     if (list.includes(value)) {
@@ -215,12 +258,15 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
 
   const handleOwnTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!ownDesc.trim()) return;
+    const title = ownTitle.trim() || ownDesc.trim();
+    if (!title) return;
+    const detail = ownTitle.trim() && ownDesc.trim() ? ` — ${ownDesc.trim()}` : '';
     await sendAlert({
-      asunto: `TAREA: ${ownDesc.trim()}`,
+      asunto: `TAREA: ${title}${detail}`,
       prioridad: ownPri,
       destinatarios: [username],
     });
+    setOwnTitle('');
     setOwnDesc('');
   };
 
@@ -245,20 +291,88 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
   const handleAddNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!noteTitle.trim() || !noteBody.trim()) return;
+    const asunto = noteTitle.trim();
+    const info = noteBody.trim();
+    const clientTxId = makeClientTxId('note');
+    const queueOffline = () => {
+      const nowD = new Date();
+      enqueueOfflineOp({
+        clientTxId,
+        companyId,
+        kind: 'note',
+        endpoint: '/api/notes',
+        method: 'POST',
+        payload: { asunto, info },
+        summary: `Post-it: ${asunto}`,
+        total: 0,
+        registradoPor: username,
+        createdAtIso: nowD.toISOString(),
+      });
+      onLocalNoteAdd?.({
+        id: clientTxId,
+        clientTxId,
+        asunto,
+        info,
+        fecha: nowD.toLocaleString('es-MX'),
+      });
+      setNoteTitle('');
+      setNoteBody('');
+      notify('Nota Guardada Offline', 'Tu post-it se sincronizará cuando regrese el servidor.');
+    };
+
+    if (!navigator.onLine) {
+      queueOffline();
+      return;
+    }
+
     try {
       await apiRequest('/api/notes', {
         method: 'POST',
-        body: JSON.stringify({ asunto: noteTitle, info: noteBody }),
+        body: JSON.stringify({ asunto, info, clientTxId }),
       });
       setNoteTitle('');
       setNoteBody('');
     } catch (err) {
-      notify('Error', (err as Error).message);
+      if (isOfflineNetworkError(err)) {
+        queueOffline();
+      } else {
+        notify('Error', (err as Error).message);
+      }
     }
   };
 
   const handleDeleteNote = async (id: string) => {
     await apiRequest(`/api/notes/${id}`, { method: 'DELETE' });
+  };
+
+  const handleToggleNoteDone = async (n: PostItNote) => {
+    try {
+      await apiRequest(`/api/notes/${encodeURIComponent(n.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ realizado: !n.realizado }),
+      });
+    } catch (err) {
+      notify('Error', (err as Error).message);
+    }
+  };
+
+  const handleSaveNoteEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingNoteId || !editingNoteTitle.trim()) return;
+    try {
+      await apiRequest(`/api/notes/${encodeURIComponent(editingNoteId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          asunto: editingNoteTitle.trim(),
+          info: editingNoteBody.trim(),
+          descripcion: editingNoteBody.trim(),
+        }),
+      });
+      setEditingNoteId(null);
+      notify('Post-it Actualizado', 'Cambios guardados correctamente.');
+    } catch (err) {
+      notify('Error', (err as Error).message);
+    }
   };
 
   const visibleAlerts = [...alertas].reverse().filter((a) => {
@@ -270,8 +384,8 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
     }
     const destLower = (a.destinatarios || []).map((d) => d.toLowerCase());
     const isDest = destLower.includes(username.toLowerCase()) || destLower.includes('general');
-    const isEmisor = a.emisor === username;
-    return isDest || isEmisor || isAdmin;
+    const isEmisor = a.emisor.toLowerCase() === username.toLowerCase();
+    return isDest || isEmisor;
   });
 
   const is24h = prefs.formato_hora === '24';
@@ -285,8 +399,9 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
 
   const renderAlertCard = (a: AlertItem) => {
     const destLower = (a.destinatarios || []).map((d) => d.toLowerCase());
-    const isDest = destLower.includes(username.toLowerCase()) || destLower.includes('general');
-    const isEmisor = a.emisor === username;
+    const isGeneral = destLower.includes('general');
+    const isDest = destLower.includes(username.toLowerCase()) || isGeneral;
+    const isEmisor = a.emisor.toLowerCase() === username.toLowerCase();
     const priColor =
       a.prioridad === 'Alta'
         ? 'text-red-600 dark:text-red-400'
@@ -345,6 +460,20 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
           <span className="font-mono tabular-nums">
             {a.fecha_creacion} {a.hora}
           </span>
+          {a.fecha_limite && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono font-semibold text-amber-600 tabular-nums dark:text-amber-400">
+                Vence: {a.fecha_limite}
+              </span>
+            </>
+          )}
+          {a.origen_ia && (
+            <span className="inline-flex items-center gap-0.5 rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+              <Sparkles className="h-2.5 w-2.5" />
+              IA
+            </span>
+          )}
         </div>
 
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
@@ -388,7 +517,7 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
                 <span>Finalizar</span>
               </button>
             )}
-            {(isEmisor || isAdmin) && !a.atendido && (
+            {(isEmisor || (isGeneral && isAdmin)) && !a.atendido && (
               <>
                 <button
                   type="button"
@@ -415,34 +544,234 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
     );
   };
 
-  const renderPostItCard = (n: PostItNote) => (
-    <div
-      key={n.id}
-      className="rounded-xl border border-amber-200 bg-amber-50/95 p-4 text-slate-900 shadow-xs dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-100"
-    >
-      <div className="flex items-start justify-between gap-2 border-b border-amber-200/70 pb-1.5 dark:border-amber-800/40">
-        <h3 className="text-sm font-bold text-amber-800 dark:text-amber-300">{n.asunto}</h3>
-        <button
-          type="button"
-          onClick={() => handleDeleteNote(n.id)}
-          className="flex h-7 w-7 items-center justify-center rounded-lg text-red-600 hover:bg-red-100 dark:hover:bg-red-900/40"
-        >
-          <X className="h-4 w-4" />
-        </button>
+  const renderPostItCard = (n: PostItNote) => {
+    const isEditing = editingNoteId === n.id;
+    const isDone = Boolean(n.realizado);
+    return (
+      <div
+        key={n.id}
+        className={`rounded-xl border p-4 shadow-xs transition-colors ${
+          isDone
+            ? 'border-emerald-300 bg-emerald-50/85 text-slate-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-100'
+            : 'border-amber-200 bg-amber-50/95 text-slate-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-100'
+        }`}
+      >
+        {isEditing ? (
+          <form onSubmit={handleSaveNoteEdit} className="space-y-2">
+            <input
+              type="text"
+              required
+              value={editingNoteTitle}
+              onChange={(e) => setEditingNoteTitle(e.target.value)}
+              className="min-h-[36px] w-full rounded-lg border border-amber-300 bg-white px-2.5 text-xs font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+            />
+            <textarea
+              rows={2}
+              value={editingNoteBody}
+              onChange={(e) => setEditingNoteBody(e.target.value)}
+              className="w-full rounded-lg border border-amber-300 bg-white p-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+            />
+            <div className="flex justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setEditingNoteId(null)}
+                className="rounded-lg border border-slate-300 px-2.5 py-1 text-[11px] font-semibold text-slate-600 dark:border-slate-700 dark:text-slate-300"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-emerald-700"
+              >
+                Guardar
+              </button>
+            </div>
+          </form>
+        ) : (
+          <>
+            <div className="flex items-start justify-between gap-2 border-b border-amber-200/70 pb-1.5 dark:border-amber-800/40">
+              <h3
+                className={`text-sm font-bold ${
+                  isDone
+                    ? 'text-emerald-800 line-through dark:text-emerald-300'
+                    : 'text-amber-800 dark:text-amber-300'
+                }`}
+              >
+                {n.asunto}
+              </h3>
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  title={isDone ? 'Marcar como pendiente' : 'Marcar como realizado'}
+                  onClick={() => void handleToggleNoteDone(n)}
+                  className={`flex h-7 w-7 items-center justify-center rounded-lg ${
+                    isDone
+                      ? 'text-emerald-600 hover:bg-emerald-100 dark:text-emerald-400 dark:hover:bg-emerald-900/40'
+                      : 'text-slate-500 hover:bg-emerald-100 hover:text-emerald-700 dark:hover:bg-emerald-900/30'
+                  }`}
+                >
+                  <Check className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  title="Editar Post-it"
+                  onClick={() => {
+                    setEditingNoteId(n.id);
+                    setEditingNoteTitle(n.asunto);
+                    setEditingNoteBody(n.descripcion || n.info);
+                  }}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-amber-700 hover:bg-amber-200/70 dark:text-amber-300 dark:hover:bg-amber-900/40"
+                >
+                  <Edit3 className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="Eliminar"
+                  onClick={() => handleDeleteNote(n.id)}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-red-600 hover:bg-red-100 dark:hover:bg-red-900/40"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <p className={`mt-2 whitespace-pre-wrap text-sm ${isDone ? 'line-through opacity-75' : ''}`}>
+              {n.descripcion || n.info}
+            </p>
+            <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-amber-800/75 dark:text-amber-300/75">
+              <span className="inline-flex items-center gap-1.5 truncate">
+                {isDone && (
+                  <span className="rounded bg-emerald-600/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                    Realizado
+                  </span>
+                )}
+                {n.creado_por && <span>De: {n.creado_por}</span>}
+                {n.origen_ia && (
+                  <span className="inline-flex items-center gap-0.5 rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                    <Sparkles className="h-2.5 w-2.5" />
+                    IA
+                  </span>
+                )}
+              </span>
+              <span className="shrink-0 font-mono tabular-nums">{n.fecha}</span>
+            </div>
+          </>
+        )}
       </div>
-      <p className="mt-2 whitespace-pre-wrap text-sm">{n.info}</p>
-      <p className="mt-2 text-right font-mono text-[11px] text-amber-800/70 tabular-nums dark:text-amber-300/70">
-        {n.fecha}
-      </p>
-    </div>
-  );
+    );
+  };
 
   return (
     <div>
+      {/* VISOR DE ESPACIO COMPACTO (VISIBLE EN TODOS LOS DASHBOARDS) */}
+      <button
+        type="button"
+        onClick={() => {
+          setStorageModalOpen(true);
+          void fetchStorageSummary();
+        }}
+        className="mb-3 flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-left shadow-xs transition-colors hover:border-blue-400 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-blue-500"
+      >
+        <div className="flex items-center gap-2.5">
+          <HardDrive className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+          <div>
+            <div className="text-xs font-bold text-slate-900 dark:text-white">
+              Espacio de Almacenamiento
+            </div>
+            <div className="text-[11px] text-slate-500">
+              {storageSummary
+                ? `Usado: ${formatBytesHuman(storageSummary.usedBytes)} · Disponible: ${formatBytesHuman(storageSummary.freeBytes)}${storageSummary.unlimited ? ' (Ilimitado)' : ''}`
+                : 'Haz clic para consultar y liberar espacio por fecha'}
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          {storageSummary && (
+            <div className="h-2 w-28 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+              <div
+                className={`h-full rounded-full ${
+                  storageSummary.usedPercent > 85
+                    ? 'bg-red-500'
+                    : storageSummary.usedPercent > 65
+                    ? 'bg-amber-500'
+                    : 'bg-blue-600'
+                }`}
+                style={{ width: `${Math.max(3, Math.min(100, storageSummary.usedPercent))}%` }}
+              />
+            </div>
+          )}
+          <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
+            Administrar →
+          </span>
+        </div>
+      </button>
+
       {/* ========================================================
-          1. ORIGINAL PC DESKTOP DASHBOARD LAYOUT (lg and up)
+          1. CREATOR-SELECTED DESKTOP DASHBOARD (7 presets)
           ======================================================== */}
-      <div className="hidden h-[calc(100vh-3rem)] gap-5 overflow-hidden lg:flex">
+      {dashboardLayout !== 'clasico' && (
+        <DashboardLayouts
+          layout={dashboardLayout}
+          username={username}
+          role={role}
+          isAdmin={isAdmin}
+          users={users}
+          onlineUsers={onlineUsers}
+          alertas={alertas}
+          visibleAlerts={visibleAlerts}
+          botones={botones}
+          notas={notas}
+          tareasCal={tareasCal}
+          prefs={prefs}
+          timeStr={timeStr}
+          ampm={ampm}
+          dateStr={dateStr}
+          weatherTemp={weatherTemp}
+          quickDest={quickDest}
+          recipientOptions={recipientOptions}
+          filterMode={filterMode}
+          setFilterMode={setFilterMode}
+          toggleRecipient={toggleRecipient}
+          setQuickDest={setQuickDest}
+          sendAlert={sendAlert}
+          ownTitle={ownTitle}
+          setOwnTitle={setOwnTitle}
+          ownDesc={ownDesc}
+          setOwnDesc={setOwnDesc}
+          ownPri={ownPri}
+          setOwnPri={setOwnPri}
+          handleOwnTask={handleOwnTask}
+          adminDest={adminDest}
+          setAdminDest={setAdminDest}
+          adminDesc={adminDesc}
+          setAdminDesc={setAdminDesc}
+          adminPri={adminPri}
+          setAdminPri={setAdminPri}
+          adminFile={adminFile}
+          setAdminFile={setAdminFile}
+          handleAdminTask={handleAdminTask}
+          noteTitle={noteTitle}
+          setNoteTitle={setNoteTitle}
+          noteBody={noteBody}
+          setNoteBody={setNoteBody}
+          handleAddNote={handleAddNote}
+          openNewBtnModal={() => {
+            setBtnEditId('');
+            setBtnName('');
+            setBtnPriority('Media');
+            setBtnColor('#2563eb');
+            setBtnSound(prefs.alert_sound || DEFAULT_ALERT_SOUND_ID);
+            setBtnModalOpen(true);
+          }}
+          onSelectModule={onSelectModule}
+          renderAlertCard={renderAlertCard}
+          renderPostItCard={renderPostItCard}
+        />
+      )}
+
+      {/* ========================================================
+          1b. ORIGINAL PC DESKTOP DASHBOARD LAYOUT ('clasico')
+          ======================================================== */}
+      <div className={`${dashboardLayout === 'clasico' ? 'hidden lg:flex' : 'hidden'} h-[calc(100vh-3rem)] gap-5 overflow-hidden`}>
         {/* LEFT COLUMN (w-[340px]) — COLLAPSIBLE ACCORDIONS */}
         <div className="flex w-[340px] shrink-0 flex-col gap-3 overflow-y-auto pr-1">
           {/* 1. Generador de Alertas */}
@@ -568,10 +897,17 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
               <input
                 type="text"
                 required
+                value={ownTitle}
+                onChange={(e) => setOwnTitle(e.target.value)}
+                placeholder="Título de la tarea..."
+                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm outline-none focus:border-amber-500 dark:border-slate-800 dark:bg-slate-950"
+              />
+              <textarea
+                rows={2}
                 value={ownDesc}
                 onChange={(e) => setOwnDesc(e.target.value)}
-                placeholder="Descripción..."
-                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm outline-none focus:border-amber-500 dark:border-slate-800 dark:bg-slate-950"
+                placeholder="Descripción detallada (opcional)..."
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs outline-none focus:border-amber-500 dark:border-slate-800 dark:bg-slate-950"
               />
               <select
                 value={ownPri}
@@ -629,75 +965,73 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
             </form>
           </details>
 
-          {/* 4. Asignar Tarea (Admin) */}
-          {isAdmin && (
-            <details
-              open
-              className="shrink-0 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900"
-            >
-              <summary className="flex cursor-pointer items-center justify-between bg-slate-50 px-4 py-3 text-sm font-semibold text-red-500 select-none hover:bg-slate-100 dark:bg-slate-950/60 dark:hover:bg-slate-800/60">
-                <span className="flex items-center gap-2">
-                  <Crown className="h-4 w-4" />
-                  <span>Asignar Tarea (Admin)</span>
-                </span>
-                <ChevronDown className="h-4 w-4 opacity-60" />
-              </summary>
-              <form onSubmit={handleAdminTask} className="space-y-2.5 p-4">
-                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Asignar a:</p>
-                <div className="grid max-h-24 grid-cols-2 gap-1.5 overflow-y-auto rounded-lg bg-slate-50 p-2 dark:bg-slate-950">
-                  {recipientOptions.map((opt) => {
-                    const selected = adminDest.includes(opt);
-                    return (
-                      <button
-                        key={opt}
-                        type="button"
-                        onClick={() => toggleRecipient(adminDest, setAdminDest, opt)}
-                        className={`min-h-[32px] truncate rounded-md border px-2 text-[11px] font-medium ${
-                          selected
-                            ? 'border-red-500 bg-red-500/15 font-bold text-red-500'
-                            : 'border-transparent bg-slate-200/60 text-slate-600 dark:bg-slate-800/70 dark:text-slate-300'
-                        }`}
-                      >
-                        {opt === 'GENERAL' ? 'TODOS' : opt}
-                      </button>
-                    );
-                  })}
-                </div>
+          {/* 4. Asignar Tarea (siempre visible en todos los dashboards) */}
+          <details
+            open
+            className="shrink-0 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900"
+          >
+            <summary className="flex cursor-pointer items-center justify-between bg-slate-50 px-4 py-3 text-sm font-semibold text-red-500 select-none hover:bg-slate-100 dark:bg-slate-950/60 dark:hover:bg-slate-800/60">
+              <span className="flex items-center gap-2">
+                <Crown className="h-4 w-4" />
+                <span>Asignar Tarea a Personal</span>
+              </span>
+              <ChevronDown className="h-4 w-4 opacity-60" />
+            </summary>
+            <form onSubmit={handleAdminTask} className="space-y-2.5 p-4">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Asignar a:</p>
+              <div className="grid max-h-24 grid-cols-2 gap-1.5 overflow-y-auto rounded-lg bg-slate-50 p-2 dark:bg-slate-950">
+                {recipientOptions.map((opt) => {
+                  const selected = adminDest.includes(opt);
+                  return (
+                    <button
+                      key={opt}
+                      type="button"
+                      onClick={() => toggleRecipient(adminDest, setAdminDest, opt)}
+                      className={`min-h-[32px] truncate rounded-md border px-2 text-[11px] font-medium ${
+                        selected
+                          ? 'border-red-500 bg-red-500/15 font-bold text-red-500'
+                          : 'border-transparent bg-slate-200/60 text-slate-600 dark:bg-slate-800/70 dark:text-slate-300'
+                      }`}
+                    >
+                      {opt === 'GENERAL' ? 'TODOS' : opt}
+                    </button>
+                  );
+                })}
+              </div>
+              <input
+                type="text"
+                required
+                value={adminDesc}
+                onChange={(e) => setAdminDesc(e.target.value)}
+                placeholder="Instrucción..."
+                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-800 dark:bg-slate-950"
+              />
+              <select
+                value={adminPri}
+                onChange={(e) => setAdminPri(e.target.value as 'Baja' | 'Media' | 'Alta')}
+                className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-800 dark:bg-slate-950"
+              >
+                <option value="Baja">Baja</option>
+                <option value="Media">Media</option>
+                <option value="Alta">Alta</option>
+              </select>
+              <label className="flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
+                <Paperclip className="h-3.5 w-3.5" />
+                <span className="truncate">{adminFile ? adminFile.name : 'Adjunto (Opcional)'}</span>
                 <input
-                  type="text"
-                  required
-                  value={adminDesc}
-                  onChange={(e) => setAdminDesc(e.target.value)}
-                  placeholder="Instrucción..."
-                  className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-800 dark:bg-slate-950"
+                  type="file"
+                  className="hidden"
+                  onChange={(e) => setAdminFile(e.target.files?.[0] || null)}
                 />
-                <select
-                  value={adminPri}
-                  onChange={(e) => setAdminPri(e.target.value as 'Baja' | 'Media' | 'Alta')}
-                  className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-800 dark:bg-slate-950"
-                >
-                  <option value="Baja">Baja</option>
-                  <option value="Media">Media</option>
-                  <option value="Alta">Alta</option>
-                </select>
-                <label className="flex min-h-[38px] cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
-                  <Paperclip className="h-3.5 w-3.5" />
-                  <span className="truncate">{adminFile ? adminFile.name : 'Adjunto (Opcional)'}</span>
-                  <input
-                    type="file"
-                    className="hidden"
-                    onChange={(e) => setAdminFile(e.target.files?.[0] || null)}
-                  />
-                </label>
-                <button
-                  type="submit"
-                  className="min-h-[40px] w-full rounded-lg bg-red-600 text-xs font-bold text-white hover:bg-red-700"
-                >
-                  ASIGNAR EMPLEADO
-                </button>
-              </form>
-            </details>
-          )}
+              </label>
+              <button
+                type="submit"
+                className="min-h-[40px] w-full rounded-lg bg-red-600 text-xs font-bold text-white hover:bg-red-700"
+              >
+                ASIGNAR EMPLEADO
+              </button>
+            </form>
+          </details>
         </div>
 
         {/* RIGHT COLUMN — BIG CENTERED HERO CLOCK & SPLIT PANELS */}
@@ -911,10 +1245,17 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
             <input
               type="text"
               required
+              value={ownTitle}
+              onChange={(e) => setOwnTitle(e.target.value)}
+              placeholder="Título de tu tarea..."
+              className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm outline-none focus:border-blue-500 dark:border-slate-800 dark:bg-slate-950"
+            />
+            <textarea
+              rows={2}
               value={ownDesc}
               onChange={(e) => setOwnDesc(e.target.value)}
-              placeholder="Descripción de tu tarea..."
-              className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm outline-none focus:border-blue-500 dark:border-slate-800 dark:bg-slate-950"
+              placeholder="Descripción detallada (opcional)..."
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm outline-none focus:border-blue-500 dark:border-slate-800 dark:bg-slate-950"
             />
             <div className="flex gap-2">
               <select
@@ -968,70 +1309,68 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
             </button>
           </form>
 
-          {/* Admin Assign Task */}
-          {isAdmin && (
-            <form
-              onSubmit={handleAdminTask}
-              className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
-            >
-              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                Asignar Tarea a Personal
-              </h2>
-              <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
-                {recipientOptions.map((opt) => {
-                  const selected = adminDest.includes(opt);
-                  return (
-                    <button
-                      key={opt}
-                      type="button"
-                      onClick={() => toggleRecipient(adminDest, setAdminDest, opt)}
-                      className={`min-h-[34px] rounded-lg px-2.5 text-xs font-medium ${
-                        selected
-                          ? 'bg-red-600 text-white'
-                          : 'border border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300'
-                      }`}
-                    >
-                      {opt === 'GENERAL' ? 'Todos' : opt}
-                    </button>
-                  );
-                })}
-              </div>
-              <input
-                type="text"
-                required
-                value={adminDesc}
-                onChange={(e) => setAdminDesc(e.target.value)}
-                placeholder="Instrucción..."
-                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-800 dark:bg-slate-950"
-              />
-              <div className="flex gap-2">
-                <select
-                  value={adminPri}
-                  onChange={(e) => setAdminPri(e.target.value as 'Baja' | 'Media' | 'Alta')}
-                  className="min-h-[44px] flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-800 dark:bg-slate-950"
-                >
-                  <option value="Baja">Baja</option>
-                  <option value="Media">Media</option>
-                  <option value="Alta">Alta</option>
-                </select>
-                <label className="flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:text-slate-300">
-                  <Paperclip className="h-4 w-4" />
-                  <span className="max-w-[90px] truncate">{adminFile ? adminFile.name : 'Adjunto'}</span>
-                  <input
-                    type="file"
-                    className="hidden"
-                    onChange={(e) => setAdminFile(e.target.files?.[0] || null)}
-                  />
-                </label>
-              </div>
-              <button
-                type="submit"
-                className="min-h-[44px] w-full rounded-xl bg-red-600 text-xs font-semibold text-white hover:bg-red-700"
+          {/* Assign Task (siempre visible en todos los dashboards) */}
+          <form
+            onSubmit={handleAdminTask}
+            className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+          >
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+              Asignar Tarea a Personal
+            </h2>
+            <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+              {recipientOptions.map((opt) => {
+                const selected = adminDest.includes(opt);
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    onClick={() => toggleRecipient(adminDest, setAdminDest, opt)}
+                    className={`min-h-[34px] rounded-lg px-2.5 text-xs font-medium ${
+                      selected
+                        ? 'bg-red-600 text-white'
+                        : 'border border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300'
+                    }`}
+                  >
+                    {opt === 'GENERAL' ? 'Todos' : opt}
+                  </button>
+                );
+              })}
+            </div>
+            <input
+              type="text"
+              required
+              value={adminDesc}
+              onChange={(e) => setAdminDesc(e.target.value)}
+              placeholder="Instrucción..."
+              className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-800 dark:bg-slate-950"
+            />
+            <div className="flex gap-2">
+              <select
+                value={adminPri}
+                onChange={(e) => setAdminPri(e.target.value as 'Baja' | 'Media' | 'Alta')}
+                className="min-h-[44px] flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-800 dark:bg-slate-950"
               >
-                Asignar al Personal
-              </button>
-            </form>
-          )}
+                <option value="Baja">Baja</option>
+                <option value="Media">Media</option>
+                <option value="Alta">Alta</option>
+              </select>
+              <label className="flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:text-slate-300">
+                <Paperclip className="h-4 w-4" />
+                <span className="max-w-[90px] truncate">{adminFile ? adminFile.name : 'Adjunto'}</span>
+                <input
+                  type="file"
+                  className="hidden"
+                  onChange={(e) => setAdminFile(e.target.files?.[0] || null)}
+                />
+              </label>
+            </div>
+            <button
+              type="submit"
+              className="min-h-[44px] w-full rounded-xl bg-red-600 text-xs font-semibold text-white hover:bg-red-700"
+            >
+              Asignar al Personal
+            </button>
+          </form>
 
           {/* Historial Operativo Mobile */}
           <section className="flex flex-col rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -1174,6 +1513,15 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
           </form>
         </div>
       )}
+      <StorageCleanupModal
+        open={storageModalOpen}
+        summary={storageSummary}
+        isAdmin={isAdmin}
+        loading={storageLoading}
+        onRefresh={() => void fetchStorageSummary()}
+        onClose={() => setStorageModalOpen(false)}
+        notify={notify}
+      />
     </div>
   );
 };

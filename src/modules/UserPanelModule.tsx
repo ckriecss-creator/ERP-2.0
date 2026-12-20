@@ -1,14 +1,15 @@
 import React, { useState } from 'react';
-import { Coffee, Link2, Mail, Play, Search, Wallet } from 'lucide-react';
+import { Calendar, CheckCircle2, Clock, Coffee, Link2, Mail, Play, Search, Trash2, Wallet, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { googleSignIn } from '../lib/googleAuth';
-import type { AccountLedgerEntry, AlertItem, BreakStatus, PublicUser, UserRole } from '../types/erp';
+import type { AccountLedgerEntry, AlertItem, BreakStatus, CalendarEvent, PublicUser, UserRole } from '../types/erp';
 
 interface UserPanelModuleProps {
   username: string;
   correo?: string;
   role: UserRole;
   alertas: AlertItem[];
+  tareasCal?: CalendarEvent[];
   cuentasEmp: AccountLedgerEntry[];
   breaks: Record<string, BreakStatus>;
   onEmailLinked?: (user: PublicUser) => void;
@@ -20,6 +21,7 @@ export const UserPanelModule: React.FC<UserPanelModuleProps> = ({
   correo,
   role,
   alertas,
+  tareasCal = [],
   cuentasEmp,
   breaks,
   onEmailLinked,
@@ -30,6 +32,8 @@ export const UserPanelModule: React.FC<UserPanelModuleProps> = ({
   const [search, setSearch] = useState('');
   const [breakReason, setBreakReason] = useState('Salida a Comer');
   const [linkingGmail, setLinkingGmail] = useState(false);
+  const [selectedFutureTask, setSelectedFutureTask] = useState<CalendarEvent | null>(null);
+  const [postponeDate, setPostponeDate] = useState('');
 
   const myBreak = breaks[username];
 
@@ -89,6 +93,66 @@ export const UserPanelModule: React.FC<UserPanelModuleProps> = ({
     } finally {
       setLinkingGmail(false);
     }
+  };
+
+  const futureTasks = tareasCal
+    .filter((ev) => {
+      if (ev.completada) return false;
+      const assigned = (ev.usuarios_asignados || ['GENERAL']).map((u) => u.toLowerCase());
+      return (
+        assigned.includes('general') ||
+        assigned.includes(username.toLowerCase()) ||
+        (ev.creado_por || '').toLowerCase() === username.toLowerCase()
+      );
+    })
+    .sort((a, b) => (a.fecha_hora || '').localeCompare(b.fecha_hora || ''));
+
+  const handleFinishFutureTask = async (ev: CalendarEvent) => {
+    try {
+      await apiRequest(`/api/calendar/${ev.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ completada: true }),
+      });
+      setSelectedFutureTask(null);
+      notify('Tarea Finalizada', 'La tarea futura quedó completada en el calendario.');
+    } catch (err) {
+      notify('Error', (err as Error).message);
+    }
+  };
+
+  const handleAdvanceFutureTask = async (ev: CalendarEvent, targetDateStr: string) => {
+    if (!targetDateStr) return;
+    const timePart = (ev.fecha_hora || '').slice(11, 16) || '09:00';
+    const nextDateTime = targetDateStr.length > 10 ? targetDateStr : `${targetDateStr} ${timePart}`;
+    try {
+      await apiRequest(`/api/calendar/${ev.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ fecha_hora: nextDateTime }),
+      });
+      setSelectedFutureTask(null);
+      notify('Tarea Pospuesta', `Reprogramada para ${nextDateTime}.`);
+    } catch (err) {
+      notify('Error', (err as Error).message);
+    }
+  };
+
+  const handleDeleteFutureTask = async (ev: CalendarEvent) => {
+    try {
+      await apiRequest(`/api/calendar/${ev.id}`, { method: 'DELETE' });
+      setSelectedFutureTask(null);
+      notify('Tarea Eliminada', 'Se eliminó del calendario.');
+    } catch (err) {
+      notify('Error', (err as Error).message);
+    }
+  };
+
+  const addDaysIso = (baseDateTime: string, days: number) => {
+    const match = baseDateTime.match(/(\d{4})-(\d{2})-(\d{2})/);
+    const d = match
+      ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+      : new Date();
+    d.setDate(d.getDate() + days);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   };
 
   return (
@@ -203,8 +267,44 @@ export const UserPanelModule: React.FC<UserPanelModuleProps> = ({
         </section>
       </div>
 
-      {/* RIGHT: BREAK CONTROL & ADMIN MONITOR */}
+      {/* RIGHT: FUTURE TASKS, BREAK CONTROL & ADMIN MONITOR */}
       <div className="space-y-6 lg:col-span-5">
+        <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <h2 className="mb-3 flex items-center gap-2 text-base font-bold text-slate-900 dark:text-white">
+            <Calendar className="h-4 w-4 text-blue-500" />
+            <span>Tareas a Futuro ({futureTasks.length})</span>
+          </h2>
+          {futureTasks.length === 0 ? (
+            <p className="py-5 text-center text-xs text-slate-500">
+              No tienes tareas futuras pendientes en el calendario.
+            </p>
+          ) : (
+            <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
+              {futureTasks.map((ev) => (
+                <button
+                  key={ev.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedFutureTask(ev);
+                    setPostponeDate((ev.fecha_hora || '').slice(0, 10));
+                  }}
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-left transition-colors hover:border-blue-400 hover:bg-blue-50/40 dark:border-slate-800 dark:bg-slate-950 dark:hover:border-blue-700"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] font-bold text-blue-600 tabular-nums dark:text-blue-400">
+                      {ev.fecha_hora}
+                    </span>
+                    <span className="text-[10px] text-slate-500">Ver detalle →</span>
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-xs font-semibold text-slate-900 dark:text-white">
+                    {ev.descripcion}
+                  </p>
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+
         <section className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
           <h2 className="mb-2 flex items-center gap-2 text-base font-bold text-slate-900 dark:text-white">
             <Mail className="h-4 w-4 text-blue-500" />
@@ -294,6 +394,10 @@ export const UserPanelModule: React.FC<UserPanelModuleProps> = ({
                     className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950"
                   >
                     <div className="font-semibold text-slate-900 dark:text-white">{a.asunto}</div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      Para: {(a.destinatarios || []).join(', ')}
+                      {a.fecha_limite ? ` · Vence: ${a.fecha_limite}` : ''}
+                    </div>
                     <div className="mt-1 text-slate-500">
                       {a.atendido
                         ? 'Finalizada'
@@ -308,6 +412,99 @@ export const UserPanelModule: React.FC<UserPanelModuleProps> = ({
           </section>
         )}
       </div>
+
+      {selectedFutureTask && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="mb-3 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-blue-600 dark:text-blue-400">
+                <Calendar className="h-5 w-5" />
+                <h3 className="font-bold text-slate-900 dark:text-white">Tarea a Futuro</h3>
+              </div>
+              <button type="button" onClick={() => setSelectedFutureTask(null)}>
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+            <div className="mb-4 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950">
+              <div className="font-mono text-xs font-bold text-blue-600 tabular-nums dark:text-blue-400">
+                {selectedFutureTask.fecha_hora}
+              </div>
+              <p className="whitespace-pre-wrap text-sm font-medium text-slate-900 dark:text-white">
+                {selectedFutureTask.descripcion}
+              </p>
+              <div className="text-[11px] text-slate-500">
+                Creado por: {selectedFutureTask.creado_por} · Para:{' '}
+                {(selectedFutureTask.usuarios_asignados || ['GENERAL']).join(', ')}
+              </div>
+            </div>
+
+            <div className="mb-4 space-y-2 rounded-xl border border-amber-200 bg-amber-50/50 p-3 dark:border-amber-900/50 dark:bg-amber-950/20">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-amber-700 dark:text-amber-300">
+                <Clock className="h-3.5 w-3.5" />
+                <span>Avanzar / Reprogramar Fecha</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleAdvanceFutureTask(
+                      selectedFutureTask,
+                      addDaysIso(selectedFutureTask.fecha_hora, 1)
+                    )
+                  }
+                  className="rounded-lg bg-amber-500/20 px-2.5 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-500/30 dark:text-amber-200"
+                >
+                  +1 día
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleAdvanceFutureTask(
+                      selectedFutureTask,
+                      addDaysIso(selectedFutureTask.fecha_hora, 7)
+                    )
+                  }
+                  className="rounded-lg bg-amber-500/20 px-2.5 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-500/30 dark:text-amber-200"
+                >
+                  +1 semana
+                </button>
+                <input
+                  type="date"
+                  value={postponeDate}
+                  onChange={(e) => setPostponeDate(e.target.value)}
+                  className="h-8 flex-1 rounded-lg border border-amber-300 bg-white px-2 text-xs dark:border-amber-800 dark:bg-slate-900"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleAdvanceFutureTask(selectedFutureTask, postponeDate)}
+                  className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700"
+                >
+                  Mover
+                </button>
+              </div>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => void handleFinishFutureTask(selectedFutureTask)}
+                className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 text-xs font-bold text-white hover:bg-emerald-700"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                <span>Finalizar</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDeleteFutureTask(selectedFutureTask)}
+                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-red-600 px-4 text-xs font-bold text-white hover:bg-red-700"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span>Eliminar</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

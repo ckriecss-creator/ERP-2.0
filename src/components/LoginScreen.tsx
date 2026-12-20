@@ -1,27 +1,56 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
+  ExternalLink,
   KeyRound,
   Lock,
   Mail,
+  RefreshCw,
   Server,
+  ShieldCheck,
   Sparkles,
   UserCheck,
   UserPlus,
+  Wifi,
 } from 'lucide-react';
 import { apiRequest, buildUploadUrl, setAuthToken, setCompanyToken } from '../lib/api';
 import { syncCompanyToCloud } from '../lib/cloudMirror';
-import { googleSignIn } from '../lib/googleAuth';
+import {
+  buildExternalGoogleRelayUrl,
+  canUseLocalhostGoogleCallback,
+  generateBridgeCode,
+  googleSignIn,
+  isGooglePopupUnsupportedError,
+  needsExternalGoogleBrowser,
+} from '../lib/googleAuth';
+import { isOfflineNetworkError } from '../lib/offlineSync';
 import {
   buildApiUrl,
+  canAutoDiscoverLan,
+  discoverLanServers,
   getCustomServerBaseUrl,
   getEffectiveServerOrigin,
+  getTunnelHeaders,
+  isElectronApp,
+  isNativeCapacitorApp,
+  isNativeCapacitorLocalOrigin,
+  isTailscaleHost,
+  MISSING_ANDROID_SERVER_MSG,
+  normalizeBaseUrl,
   setCustomServerBaseUrl,
+  testServerConnection,
+  type DiscoveredServer,
 } from '../lib/serverConnection';
-import type { FiscalData, PublicCompany, PublicUser } from '../types/erp';
+import {
+  buildStandaloneBootstrap,
+  makeStandaloneToken,
+} from '../lib/standaloneMode';
+import type { FiscalData, PublicCompany, PublicUser, RentActivityMode } from '../types/erp';
 import { PWAInstallButton } from './PWAInstallButton';
+import { ServerQrPairing } from './ServerQrPairing';
 
 interface LoginScreenProps {
   onAuthenticated: (token: string, company: PublicCompany, user: PublicUser) => void;
@@ -29,6 +58,7 @@ interface LoginScreenProps {
 
 type AuthStep =
   | 'google_entry'
+  | 'bootstrap_master'
   | 'google_company_setup'
   | 'manual_register'
   | 'company_login'
@@ -88,9 +118,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [setupShowFiscal, setSetupShowFiscal] = useState(false);
   const [setupFiscal, setSetupFiscal] = useState<FiscalData>({});
 
-  // Direct email/password login on main entry
+  // Direct email/username + password login on main entry
   const [directEmail, setDirectEmail] = useState('');
   const [directPass, setDirectPass] = useState('');
+
+  // External browser Google Sign-In relay (PC localhost / .exe / Android APK)
+  const [bridgeOpen, setBridgeOpen] = useState(false);
+  const [bridgeCode, setBridgeCode] = useState('');
+  const [bridgeUrl, setBridgeUrl] = useState('');
+  const [bridgePasteToken, setBridgePasteToken] = useState('');
+  const [bridgeCopied, setBridgeCopied] = useState(false);
+  const [bridgePolling, setBridgePolling] = useState(false);
+  const bridgePollRef = useRef<number | null>(null);
 
   // Account & company creation (Google linking is inside user panel after sign-in)
   const [manNombre, setManNombre] = useState('');
@@ -121,16 +160,187 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [renewEmail, setRenewEmail] = useState('');
   const [renewKey, setRenewKey] = useState('');
 
-  // Real-Time Server connection (for PC EXE & Android APK sync)
+  // Master creator accounts are silently pre-initialized on the server (never prompted on install)
+  const [masterNeedsBootstrap, setMasterNeedsBootstrap] = useState(false);
+  const [creatorEmails, setCreatorEmails] = useState<string[]>([]);
+  const [bootstrapEmail, setBootstrapEmail] = useState('');
+  const [bootstrapPass, setBootstrapPass] = useState('');
+  const [bootstrapPassConfirm, setBootstrapPassConfirm] = useState('');
+
+  // Real-Time Server connection (optional for Android standalone, syncs PC EXE & Android)
   const [serverOpen, setServerOpen] = useState(false);
   const [serverUrlInput, setServerUrlInput] = useState(() => getCustomServerBaseUrl());
-  const [serverStatusMsg, setServerStatusMsg] = useState('');
+  const [serverStatusMsg, setServerStatusMsg] = useState(() => {
+    if (!isNativeCapacitorLocalOrigin()) return '';
+    return 'Opcional: puedes entrar directo en modo Android o conectar a tu PC servidor por Tailscale / QR.';
+  });
+  const [standaloneOpen, setStandaloneOpen] = useState(false);
+  const [standaloneBizName, setStandaloneBizName] = useState('');
+  const [standaloneMode, setStandaloneMode] = useState<RentActivityMode>('ambas');
+  const [serverStatusOk, setServerStatusOk] = useState(false);
+  const [testingServer, setTestingServer] = useState(false);
   const [lanIps, setLanIps] = useState<string[]>([]);
+  const [tailscaleIps, setTailscaleIps] = useState<string[]>([]);
+  const [discoveringLan, setDiscoveringLan] = useState(false);
+  const [discoveredServers, setDiscoveredServers] = useState<DiscoveredServer[]>([]);
+  const [copiedIp, setCopiedIp] = useState<string | null>(null);
+  const autoDiscoveryRanRef = useRef(false);
+  const discoveringLanRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  const connectToServer = useCallback(async (rawUrl: string) => {
+    const trimmed = rawUrl.trim();
+    if (trimmed) setServerUrlInput(trimmed);
+    setServerStatusMsg('');
+    setServerStatusOk(false);
+    setTestingServer(true);
+    try {
+      const result = await testServerConnection(trimmed);
+      if (!mountedRef.current) return;
+      if (!result.ok) {
+        setServerStatusOk(false);
+        setServerStatusMsg(
+          result.error || 'No se pudo contactar ese servidor. Verifica IP, puerto 3000 o HTTPS.'
+        );
+        return;
+      }
+      setCustomServerBaseUrl(trimmed ? result.origin : null);
+      setServerUrlInput(trimmed ? result.origin : '');
+      setLanIps(result.lanUrls || []);
+      setTailscaleIps(result.tailscaleUrls || []);
+      setError('');
+      setServerStatusOk(true);
+      setServerStatusMsg(
+        result.isTailscale
+          ? `Conectado por Tailscale a ${result.origin}`
+          : `Conectado correctamente a ${result.origin}`
+      );
+      window.setTimeout(() => window.location.reload(), 300);
+    } finally {
+      if (mountedRef.current) setTestingServer(false);
+    }
+  }, []);
+
+  const handleDiscoverLan = useCallback(
+    async (autoConnectSingle = false) => {
+      if (discoveringLanRef.current || !canAutoDiscoverLan()) return;
+      discoveringLanRef.current = true;
+      setDiscoveringLan(true);
+      setServerOpen(true);
+      setServerStatusOk(false);
+      setServerStatusMsg('Buscando PC CISTek ERP en tu Wi-Fi...');
+      try {
+        const raw = await discoverLanServers(1800);
+        if (!mountedRef.current) return;
+        const results = isElectronApp() ? raw.filter((srv) => !srv.isSelf) : raw;
+        setDiscoveredServers(results);
+        if (autoConnectSingle && results.length === 1) {
+          setServerStatusOk(true);
+          setServerStatusMsg(`PC encontrada (${results[0].host}). Conectando...`);
+          discoveringLanRef.current = false;
+          setDiscoveringLan(false);
+          await connectToServer(results[0].url);
+          return;
+        }
+        if (results.length > 0) {
+          setServerStatusOk(true);
+          setServerStatusMsg(
+            results.length === 1
+              ? 'Se encontró CISTek ERP en tu Wi-Fi. Tócalo para conectar:'
+              : `Se encontraron ${results.length} equipos CISTek ERP en tu Wi-Fi. Elige tu PC:`
+          );
+        } else {
+          setServerStatusOk(false);
+          setServerStatusMsg(
+            'No se encontró ninguna PC en este Wi-Fi. Abre CISTek ERP en tu PC, verifica que estén en el mismo Wi-Fi y que el Firewall de Windows permita el puerto 3000 y UDP 41234, o escribe la IP/URL abajo.'
+          );
+        }
+      } finally {
+        discoveringLanRef.current = false;
+        if (mountedRef.current) setDiscoveringLan(false);
+      }
+    },
+    [connectToServer]
+  );
+
+  const handleCopyIp = async (ipUrl: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(ipUrl);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = ipUrl;
+        ta.setAttribute('readonly', '');
+        ta.className = 'fixed -left-[9999px] opacity-0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedIp(ipUrl);
+      window.setTimeout(() => {
+        if (mountedRef.current) {
+          setCopiedIp((curr) => (curr === ipUrl ? null : curr));
+        }
+      }, 2000);
+    } catch {
+      // Ignore clipboard restrictions
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (autoDiscoveryRanRef.current) return;
+    autoDiscoveryRanRef.current = true;
+
+    if (isNativeCapacitorLocalOrigin() && canAutoDiscoverLan()) {
+      void handleDiscoverLan(true);
+    }
+
+    if (!isNativeCapacitorApp()) {
+      const origin = getEffectiveServerOrigin();
+      fetch(`${origin}/api/server-info`, { headers: getTunnelHeaders(origin) })
+        .then((r) =>
+          r.ok && (r.headers.get('content-type') || '').includes('application/json') ? r.json() : null
+        )
+        .then((d: { lanUrls?: string[]; tailscaleUrls?: string[] } | null) => {
+          if (mountedRef.current && Array.isArray(d?.lanUrls) && d.lanUrls.length > 0) {
+            setLanIps(d.lanUrls);
+          }
+          if (mountedRef.current && Array.isArray(d?.tailscaleUrls) && d.tailscaleUrls.length > 0) {
+            setTailscaleIps(d.tailscaleUrls);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [handleDiscoverLan]);
 
   useEffect(() => {
     let active = true;
     (async () => {
+      let needsSetup = false;
       try {
+        if (!isNativeCapacitorLocalOrigin()) {
+          try {
+            const status = await apiRequest<{
+              masterBootstrapped?: boolean;
+              envConfigured?: boolean;
+              defaultCreatorEmail?: string;
+              creatorEmails?: string[];
+            }>('/api/auth/status');
+            needsSetup = false;
+            setMasterNeedsBootstrap(false);
+          } catch {
+            // Keep default login if server status is temporarily unreachable
+          }
+        }
+
         const remembered = loadRememberedCompany();
         if (remembered?.id) {
           try {
@@ -152,7 +362,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
               setError(apiErr.message);
               setStep('renew');
             } else {
-              clearRememberedCompany();
+              if (!isOfflineNetworkError(ctxErr)) {
+                clearRememberedCompany();
+              }
               setStep('google_entry');
             }
           }
@@ -179,20 +391,51 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     });
   };
 
-  const handleGoogleLogin = async () => {
-    setError('');
-    setSuccess('');
-    setSubmitting(true);
-    try {
-      const { accessToken } = await googleSignIn();
-      const rawRes = await fetch(buildApiUrl('/api/auth/google-login'), {
+  const stopBridgePolling = useCallback(() => {
+    if (bridgePollRef.current !== null) {
+      window.clearInterval(bridgePollRef.current);
+      bridgePollRef.current = null;
+    }
+    setBridgePolling(false);
+  }, []);
+
+  useEffect(() => () => stopBridgePolling(), [stopBridgePolling]);
+
+  const finishGoogleLogin = useCallback(
+    async (
+      accessToken: string,
+      gUser?: { email?: string | null; displayName?: string | null }
+    ) => {
+      if (isNativeCapacitorLocalOrigin() && gUser) {
+        const boot = buildStandaloneBootstrap({
+          email: gUser.email || undefined,
+          userName: gUser.displayName || gUser.email?.split('@')[0] || 'Administrador',
+          companyName:
+            standaloneBizName.trim() ||
+            (gUser.displayName ? `Negocio de ${gUser.displayName}` : 'Mi Negocio (Android)'),
+          activityMode: standaloneMode,
+        });
+        const localToken = makeStandaloneToken(boot.company.id);
+        setAuthToken(localToken);
+        onAuthenticated(localToken, boot.company, boot.me);
+        return;
+      }
+      const googleLoginUrl = buildApiUrl('/api/auth/google-login');
+      const rawRes = await fetch(googleLoginUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${accessToken}`,
+          ...getTunnelHeaders(googleLoginUrl),
         },
         body: JSON.stringify({ companyId: connectedCompany?.id }),
       });
+      const contentType = rawRes.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'El servidor no respondió con JSON válido. Verifica la dirección en "Conexión Servidor en Tiempo Real".'
+        );
+      }
       const data = await rawRes.json();
       if (!rawRes.ok) {
         if (data?.expired) {
@@ -201,6 +444,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         }
         throw new Error(data?.error || 'Error al iniciar sesión con Google');
       }
+
+      stopBridgePolling();
+      setBridgeOpen(false);
+      setBridgePasteToken('');
 
       if (data.mode === 'user') {
         if (rememberDevice && data.company?.id !== 'master') {
@@ -238,8 +485,115 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         setFirstAdminEmail(data.company?.correo || '');
         setStep(data.needsFirstAdmin ? 'first_admin' : 'user_login');
       }
+    },
+    [
+      connectedCompany?.id,
+      onAuthenticated,
+      rememberDevice,
+      standaloneBizName,
+      standaloneMode,
+      stopBridgePolling,
+    ]
+  );
+
+  const startExternalGoogleBridge = useCallback(async () => {
+    stopBridgePolling();
+    const code = generateBridgeCode();
+    const url = buildExternalGoogleRelayUrl(code);
+    setBridgeCode(code);
+    setBridgeUrl(url);
+    setBridgeCopied(false);
+    setBridgeOpen(true);
+
+    if (canUseLocalhostGoogleCallback()) {
+      try {
+        await fetch(buildApiUrl('/api/auth/google-browser/start'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code }),
+        });
+        setBridgePolling(true);
+        bridgePollRef.current = window.setInterval(() => {
+          void (async () => {
+            try {
+              const r = await fetch(
+                buildApiUrl(`/api/auth/google-browser/poll/${encodeURIComponent(code)}`)
+              );
+              if (!r.ok) return;
+              const d = (await r.json()) as {
+                ready?: boolean;
+                expired?: boolean;
+                accessToken?: string;
+              };
+              if (d.expired) {
+                stopBridgePolling();
+                return;
+              }
+              if (d.ready && d.accessToken) {
+                stopBridgePolling();
+                setSubmitting(true);
+                setError('');
+                try {
+                  await finishGoogleLogin(d.accessToken);
+                } catch (err) {
+                  setError((err as Error).message);
+                } finally {
+                  setSubmitting(false);
+                }
+              }
+            } catch {
+              // ignore transient poll errors
+            }
+          })();
+        }, 2500);
+      } catch {
+        setBridgePolling(false);
+      }
+    }
+  }, [finishGoogleLogin, stopBridgePolling]);
+
+  const handleSubmitBridgeToken = async () => {
+    const cleanToken = bridgePasteToken.trim();
+    if (!cleanToken) {
+      setError('Pega el código de sesión obtenido en Chrome o Brave.');
+      return;
+    }
+    setError('');
+    setSuccess('');
+    setSubmitting(true);
+    try {
+      await finishGoogleLogin(cleanToken);
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCopyBridgeUrl = async () => {
+    if (!bridgeUrl) return;
+    try {
+      await navigator.clipboard.writeText(bridgeUrl);
+      setBridgeCopied(true);
+      window.setTimeout(() => setBridgeCopied(false), 2500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleGoogleLogin = async () => {
+    setError('');
+    setSuccess('');
+    setSubmitting(true);
+    try {
+      const { user: gUser, accessToken } = await googleSignIn();
+      await finishGoogleLogin(accessToken, gUser);
+    } catch (err) {
+      const msg = (err as Error).message || 'Error al iniciar sesión con Google';
+      setError(msg);
+      if (isGooglePopupUnsupportedError(msg) && !bridgeOpen) {
+        void startExternalGoogleBridge();
+      }
     } finally {
       setSubmitting(false);
     }
@@ -279,10 +633,53 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         setStep(res.needsFirstAdmin ? 'first_admin' : 'user_login');
       }
     } catch (err) {
-      const apiErr = err as Error & { expired?: boolean; correo?: string };
+      const apiErr = err as Error & { expired?: boolean; correo?: string; needsBootstrap?: boolean };
       if (apiErr.expired) {
         setRenewEmail(apiErr.correo || directEmail);
         setStep('renew');
+      }
+      setError(apiErr.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleBootstrapMaster = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setSuccess('');
+    const pass = bootstrapPass.trim();
+    if (pass.length < 6) {
+      setError('La contraseña de creador debe tener al menos 6 caracteres.');
+      return;
+    }
+    if (pass !== bootstrapPassConfirm.trim()) {
+      setError('Las contraseñas no coinciden.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{
+        token: string;
+        company: PublicCompany;
+        user: PublicUser;
+      }>('/api/auth/bootstrap-master', {
+        method: 'POST',
+        body: JSON.stringify({
+          correo: bootstrapEmail,
+          password: pass,
+        }),
+      });
+      setMasterNeedsBootstrap(false);
+      setBootstrapPass('');
+      setBootstrapPassConfirm('');
+      setAuthToken(res.token);
+      onAuthenticated(res.token, res.company, res.user);
+    } catch (err) {
+      const apiErr = err as Error & { status?: number };
+      if (apiErr.status === 409) {
+        setMasterNeedsBootstrap(false);
+        setStep('google_entry');
       }
       setError(apiErr.message);
     } finally {
@@ -369,11 +766,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     setSuccess('');
     setSubmitting(true);
     try {
-      const rawRes = await fetch(buildApiUrl('/api/auth/google-complete-setup'), {
+      const googleSetupUrl = buildApiUrl('/api/auth/google-complete-setup');
+      const rawRes = await fetch(googleSetupUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${setupToken}`,
+          ...getTunnelHeaders(googleSetupUrl),
         },
         body: JSON.stringify({
           companyName: setupCompanyName,
@@ -383,6 +782,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           fiscal: setupShowFiscal ? setupFiscal : undefined,
         }),
       });
+      const contentType = rawRes.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error(
+          'El servidor no respondió con JSON válido. Verifica la conexión con el servidor ERP.'
+        );
+      }
       const data = await rawRes.json();
       if (!rawRes.ok) {
         throw new Error(data?.error || 'No se pudo crear la empresa.');
@@ -615,20 +1020,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     setStep('google_entry');
   };
 
-  const handleTestAndSaveServer = async () => {
-    setServerStatusMsg('');
-    setCustomServerBaseUrl(serverUrlInput || null);
-    try {
-      const origin = getEffectiveServerOrigin();
-      const res = await fetch(`${origin}/api/server-info`);
-      if (!res.ok) throw new Error('Sin respuesta');
-      const data = (await res.json()) as { lanUrls?: string[] };
-      setLanIps(data.lanUrls || []);
-      setServerStatusMsg(`Conectado correctamente a ${origin}`);
-      window.location.reload();
-    } catch {
-      setServerStatusMsg('No se pudo contactar ese servidor. Verifica IP, puerto 3000 o HTTPS.');
-    }
+  const handleTestAndSaveServer = async (overrideUrl?: string) => {
+    await connectToServer(typeof overrideUrl === 'string' ? overrideUrl : serverUrlInput);
   };
 
   if (loading) {
@@ -683,6 +1076,90 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           </div>
         )}
 
+        {step === 'bootstrap_master' && (
+          <form onSubmit={handleBootstrapMaster} className="space-y-4">
+            <div className="flex items-start gap-2.5 rounded-xl border border-blue-500/40 bg-blue-500/10 p-3 text-xs text-blue-700 dark:text-blue-300">
+              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
+              <div>
+                <div className="font-bold">Activación Inicial de Creador</div>
+                <div className="mt-0.5 opacity-90">
+                  Define la contraseña inicial para activar ambos correos creadores (
+                  {creatorEmails.join(' y ')}). Este paso se bloquea automáticamente al completarse.
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                Correo Creador con el que entrarás
+              </label>
+              <select
+                value={bootstrapEmail}
+                onChange={(e) => setBootstrapEmail(e.target.value)}
+                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
+              >
+                {creatorEmails.map((email) => (
+                  <option key={email} value={email}>
+                    {email}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                Contraseña de Creador (mínimo 6 caracteres)
+              </label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                autoComplete="new-password"
+                value={bootstrapPass}
+                onChange={(e) => setBootstrapPass(e.target.value)}
+                placeholder="Ingresa la contraseña"
+                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                Confirmar Contraseña
+              </label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                autoComplete="new-password"
+                value={bootstrapPassConfirm}
+                onChange={(e) => setBootstrapPassConfirm(e.target.value)}
+                placeholder="Repite la contraseña"
+                className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-60"
+            >
+              <ShieldCheck className="h-4 w-4" />
+              <span>{submitting ? 'Activando cuentas...' : 'Activar Cuentas Creadoras y Entrar'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setError('');
+                setStep('google_entry');
+              }}
+              className="min-h-[40px] w-full rounded-xl border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              Ir al inicio de sesión normal
+            </button>
+          </form>
+        )}
+
         {step === 'google_entry' && (
           <div className="space-y-4">
             <div className="text-center">
@@ -694,12 +1171,164 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
               </p>
             </div>
 
+            {masterNeedsBootstrap && (
+              <button
+                type="button"
+                onClick={() => {
+                  setError('');
+                  setStep('bootstrap_master');
+                }}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-blue-500/40 bg-blue-500/10 px-3 py-2.5 text-xs font-semibold text-blue-700 transition hover:bg-blue-500/15 dark:text-blue-300"
+              >
+                <ShieldCheck className="h-4 w-4 shrink-0" />
+                <span>Primera vez: Activar contraseña de creador</span>
+              </button>
+            )}
+
             {renderGoogleButton('Iniciar Sesión con Google')}
+
+            {(needsExternalGoogleBrowser() || bridgeOpen) && (
+              <div className="space-y-2.5 rounded-xl border border-blue-500/30 bg-blue-500/5 p-3 text-left">
+                {!bridgeOpen ? (
+                  <button
+                    type="button"
+                    onClick={() => void startExternalGoogleBridge()}
+                    className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-blue-500/40 bg-white px-3 text-xs font-bold text-blue-700 transition hover:bg-blue-50 dark:bg-slate-900 dark:text-blue-300 dark:hover:bg-slate-800"
+                  >
+                    <ExternalLink className="h-4 w-4 shrink-0" />
+                    <span>Abrir Google en Chrome / Brave (PC y Android)</span>
+                  </button>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-blue-700 dark:text-blue-300">
+                        Paso 1: Autorizar Google en Chrome / Brave
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          stopBridgePolling();
+                          setBridgeOpen(false);
+                        }}
+                        className="text-[11px] font-semibold text-slate-500 hover:text-slate-700 dark:text-slate-400"
+                      >
+                        Cerrar
+                      </button>
+                    </div>
+                    <p className="text-[11px] leading-snug text-slate-600 dark:text-slate-300">
+                      Abre el enlace en <strong>Chrome, Brave o Edge</strong>, inicia sesión con tu
+                      cuenta Google y regresa aquí
+                      {bridgePolling
+                        ? ' (entrarás automáticamente o pega el código abajo).'
+                        : ' y pega el código de sesión abajo.'}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <a
+                        href={bridgeUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 text-xs font-bold text-white hover:bg-blue-700"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>Abrir en Navegador</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyBridgeUrl()}
+                        className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>{bridgeCopied ? 'Copiado' : 'Copiar enlace'}</span>
+                      </button>
+                    </div>
+                    {bridgeCode && (
+                      <div className="rounded-lg border border-slate-200 bg-white/70 px-2.5 py-1.5 font-mono text-[10px] text-slate-500 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-400">
+                        Sesión: {bridgeCode.slice(0, 12)}...
+                        {bridgePolling ? ' · Esperando respuesta automática...' : ''}
+                      </div>
+                    )}
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={bridgePasteToken}
+                        onChange={(e) => setBridgePasteToken(e.target.value)}
+                        placeholder="Pega el código de sesión de Google"
+                        className="min-h-[38px] min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 font-mono text-[11px] outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
+                      />
+                      <button
+                        type="button"
+                        disabled={submitting || !bridgePasteToken.trim()}
+                        onClick={() => void handleSubmitBridgeToken()}
+                        className="min-h-[38px] shrink-0 rounded-lg bg-emerald-600 px-3 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        Entrar
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isNativeCapacitorLocalOrigin() && (
+              <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 text-left">
+                {!standaloneOpen ? (
+                  <button
+                    type="button"
+                    onClick={() => setStandaloneOpen(true)}
+                    className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-3 text-xs font-bold text-white hover:bg-emerald-700"
+                  >
+                    <Sparkles className="h-4 w-4 shrink-0" />
+                    <span>Usar solo en este Android (sin servidor PC)</span>
+                  </button>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                      Iniciar en este teléfono sin PC servidor
+                    </div>
+                    <input
+                      type="text"
+                      value={standaloneBizName}
+                      onChange={(e) => setStandaloneBizName(e.target.value)}
+                      placeholder="Nombre de tu negocio (ej. Mi Tienda)"
+                      className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                    <select
+                      value={standaloneMode}
+                      onChange={(e) => setStandaloneMode(e.target.value as RentActivityMode)}
+                      className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    >
+                      <option value="ambas">Tienda + Restaurante</option>
+                      <option value="tienda">Solo Tienda / Punto de Venta</option>
+                      <option value="restaurante">Solo Restaurante</option>
+                      <option value="gimnasio">Gimnasio &amp; Socios</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const boot = buildStandaloneBootstrap({
+                          companyName: standaloneBizName.trim() || 'Mi Negocio (Android)',
+                          activityMode: standaloneMode,
+                        });
+                        const localToken = makeStandaloneToken(boot.company.id);
+                        setAuthToken(localToken);
+                        onAuthenticated(localToken, boot.company, boot.me);
+                      }}
+                      className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 text-xs font-bold text-white hover:bg-emerald-700"
+                    >
+                      Entrar Ahora en Android
+                    </button>
+                  </div>
+                )}
+                <p className="text-[10.5px] leading-snug text-slate-600 dark:text-slate-400">
+                  Tus temas, alertas y datos se guardan directo en tu teléfono (sin PC). Podrás conectar tu IP de Tailscale / QR después en <strong>Configuración</strong>.
+                </p>
+              </div>
+            )}
 
             <div className="relative flex items-center py-1">
               <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
               <span className="mx-3 shrink-0 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                o inicia sesión con correo
+                o entra con correo / usuario
               </span>
               <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
             </div>
@@ -708,11 +1337,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
               <div className="relative">
                 <Mail className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-slate-400" />
                 <input
-                  type="email"
+                  type="text"
                   required
+                  autoComplete="username"
                   value={directEmail}
                   onChange={(e) => setDirectEmail(e.target.value)}
-                  placeholder="Correo electrónico"
+                  placeholder="Correo electrónico o Usuario (ej. Cistek)"
                   className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 pl-10 pr-3.5 text-sm outline-none focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950"
                 />
               </div>
@@ -1167,16 +1797,52 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
 
         {/* REAL-TIME SERVER SYNC CONFIG FOR PC EXE & ANDROID */}
         <div className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800">
+          {isElectronApp() && lanIps.length > 0 && !getCustomServerBaseUrl() && (
+            <div className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/70 px-3 py-2 text-[11px] dark:border-blue-900/50 dark:bg-blue-950/30">
+              <div className="min-w-0">
+                <div className="font-semibold text-blue-700 dark:text-blue-300">
+                  IP para celulares (mismo Wi-Fi)
+                </div>
+                <div className="truncate font-mono text-slate-700 dark:text-slate-200">
+                  {lanIps[0]}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCopyIp(lanIps[0])}
+                className="flex shrink-0 items-center gap-1 rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-blue-700 hover:bg-blue-50 dark:border-blue-800 dark:bg-slate-900 dark:text-blue-300 dark:hover:bg-slate-800"
+              >
+                {copiedIp === lanIps[0] ? (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                    <span>Copiado</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>Copiar</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
             onClick={() => {
               const next = !serverOpen;
               setServerOpen(next);
-              if (next) {
-                fetch(`${getEffectiveServerOrigin()}/api/server-info`)
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then((d: { lanUrls?: string[] } | null) => {
+              if (next && !isNativeCapacitorLocalOrigin()) {
+                const origin = getEffectiveServerOrigin();
+                fetch(`${origin}/api/server-info`, { headers: getTunnelHeaders(origin) })
+                  .then((r) =>
+                    r.ok && (r.headers.get('content-type') || '').includes('application/json')
+                      ? r.json()
+                      : null
+                  )
+                  .then((d: { lanUrls?: string[]; tailscaleUrls?: string[] } | null) => {
                     if (d?.lanUrls) setLanIps(d.lanUrls);
+                    if (d?.tailscaleUrls) setTailscaleIps(d.tailscaleUrls);
                   })
                   .catch(() => {});
               }
@@ -1190,42 +1856,183 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           {serverOpen && (
             <div className="mt-3 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950">
               <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                Para trabajar todos los usuarios en tiempo real entre PC EXE y Android, ingresa la dirección del servidor central o IP local:
+                Para trabajar todos los usuarios en tiempo real entre PC EXE y Android, busca tu PC en el mismo Wi-Fi o ingresa la dirección del servidor:
               </p>
-              {lanIps.length > 0 && (
-                <div className="font-mono text-[11px] text-blue-600 dark:text-blue-400">
-                  IP local de este equipo: {lanIps.join(' · ')}
+
+              {canAutoDiscoverLan() && (
+                <button
+                  type="button"
+                  disabled={discoveringLan || testingServer}
+                  onClick={() => void handleDiscoverLan(false)}
+                  className="flex min-h-[38px] w-full items-center justify-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-60 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-300 dark:hover:bg-blue-950/70"
+                >
+                  {discoveringLan ? (
+                    <>
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                      <span>Buscando PC en mi Wi-Fi...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Wifi className="h-3.5 w-3.5" />
+                      <span>Buscar PC en mi Wi-Fi</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              {discoveredServers.length > 0 && (
+                <div className="space-y-1.5">
+                  {discoveredServers.map((srv) => (
+                    <button
+                      key={srv.url}
+                      type="button"
+                      disabled={testingServer}
+                      onClick={() => void handleTestAndSaveServer(srv.url)}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-2.5 py-2 text-left transition hover:border-emerald-400 hover:bg-emerald-50/50 disabled:opacity-60 dark:border-emerald-900/50 dark:bg-slate-900 dark:hover:bg-emerald-950/30"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-semibold text-slate-800 dark:text-slate-100">
+                          {srv.host}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                          {srv.url} · v{srv.version}
+                        </div>
+                      </div>
+                      <span className="shrink-0 rounded-md bg-emerald-600 px-2 py-1 text-[10px] font-semibold text-white">
+                        Conectar
+                      </span>
+                    </button>
+                  ))}
                 </div>
               )}
+
+              {tailscaleIps.length > 0 && (
+                <div className="space-y-1 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2">
+                  <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                    IP fija Tailscale (fuera de tu red / datos móviles):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {tailscaleIps.map((ipUrl) => (
+                      <button
+                        key={ipUrl}
+                        type="button"
+                        onClick={() => void handleCopyIp(ipUrl)}
+                        className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-white px-2 py-1 font-mono text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50 dark:bg-slate-900 dark:text-emerald-300"
+                      >
+                        <span>{ipUrl}</span>
+                        {copiedIp === ipUrl ? (
+                          <CheckCircle2 className="h-3 w-3 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-3 w-3 opacity-70" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {lanIps.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    IP local de este equipo:
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {lanIps.map((ipUrl) => (
+                      <button
+                        key={ipUrl}
+                        type="button"
+                        onClick={() => void handleCopyIp(ipUrl)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] text-blue-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-blue-400 dark:hover:bg-slate-800"
+                      >
+                        <span>{ipUrl}</span>
+                        {copiedIp === ipUrl ? (
+                          <CheckCircle2 className="h-3 w-3 text-emerald-500" />
+                        ) : (
+                          <Copy className="h-3 w-3 opacity-70" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
+                <strong className="text-slate-700 dark:text-slate-200">¿Usas Tailscale?</strong> Actívalo en tu PC y en tu celular/tablet con la misma cuenta, escanea el QR de la PC o escribe abajo la IP{' '}
+                <span className="font-mono">100.x.x.x</span> (el puerto <span className="font-mono">:3000</span> se agrega solo).
+                {isTailscaleHost(serverUrlInput) && (
+                  <span className="ml-1 font-bold text-emerald-600 dark:text-emerald-400">
+                    · Tailscale detectado
+                  </span>
+                )}
+              </div>
+
+              <ServerQrPairing
+                currentUrl={serverUrlInput || getEffectiveServerOrigin()}
+                tailscaleUrls={tailscaleIps}
+                lanUrls={lanIps}
+                companyId={connectedCompany?.id}
+                companyName={connectedCompany?.nombre}
+                onScanned={(payload) => {
+                  if (payload.companyId && payload.companyName) {
+                    try {
+                      localStorage.setItem(
+                        'cistek_remembered_company',
+                        JSON.stringify({ id: payload.companyId, nombre: payload.companyName })
+                      );
+                    } catch {
+                      // ignore storage error
+                    }
+                  }
+                  void handleTestAndSaveServer(payload.url);
+                }}
+              />
+
               <input
                 type="text"
                 value={serverUrlInput}
                 onChange={(e) => setServerUrlInput(e.target.value)}
-                placeholder="http://192.168.1.50:3000 o https://tu-erp.com"
+                onBlur={() => {
+                  if (serverUrlInput.trim()) setServerUrlInput(normalizeBaseUrl(serverUrlInput));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !testingServer) {
+                    e.preventDefault();
+                    void handleTestAndSaveServer();
+                  }
+                }}
+                placeholder="100.x.x.x (Tailscale), 192.168.1.50 o https://tu-erp.com"
                 className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-2.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
               />
               <div className="flex gap-2">
                 <button
                   type="button"
+                  disabled={testingServer}
                   onClick={() => void handleTestAndSaveServer()}
-                  className="min-h-[36px] flex-1 rounded-lg bg-blue-600 text-xs font-semibold text-white hover:bg-blue-700"
+                  className="min-h-[36px] flex-1 rounded-lg bg-blue-600 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
                 >
-                  Conectar Servidor
+                  {testingServer ? 'Probando...' : 'Conectar Servidor'}
                 </button>
                 <button
                   type="button"
+                  disabled={testingServer}
                   onClick={() => {
                     setServerUrlInput('');
                     setCustomServerBaseUrl(null);
                     window.location.reload();
                   }}
-                  className="min-h-[36px] rounded-lg border border-slate-300 px-3 text-xs font-semibold dark:border-slate-700"
+                  className="min-h-[36px] rounded-lg border border-slate-300 px-3 text-xs font-semibold disabled:opacity-60 dark:border-slate-700"
                 >
                   Local
                 </button>
               </div>
               {serverStatusMsg && (
-                <div className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                <div
+                  className={`text-[11px] font-medium ${
+                    serverStatusOk
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
                   {serverStatusMsg}
                 </div>
               )}
@@ -1235,7 +2042,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       </main>
 
       <footer className="text-center text-xs text-slate-500 dark:text-slate-500">
-        CISTek&apos;s ERP · PC EXE &amp; Android en Tiempo Real
+        CISTek&apos;s ERP v3.0 · PC EXE &amp; Android en Tiempo Real
       </footer>
     </div>
   );

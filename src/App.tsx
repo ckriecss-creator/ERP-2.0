@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BellRing, Calculator, CalendarClock, CloudUpload, Coffee, MessageSquare, RefreshCw, Utensils, WifiOff, X } from 'lucide-react';
+import { BellRing, Calculator, CalendarClock, CloudUpload, MessageSquare, RefreshCw, Utensils, WifiOff, X } from 'lucide-react';
 import { apiRequest, buildUploadUrl, getAuthToken, setAuthToken, setCompanyToken } from './lib/api';
+import { getSignedInGoogleEmail, uploadCompanyBackupToCloud } from './lib/cloudBackup';
+import { hasConfiguredFirestore } from './lib/firebase';
 import { logoutGoogle } from './lib/googleAuth';
 import {
   dispatchSystemNotification,
@@ -8,7 +10,14 @@ import {
   getNotificationPermissionState,
   requestMobileNotificationAuthorization,
   setScreenWakeLock,
+  syncNotificationPermissionState,
 } from './lib/notifications';
+import {
+  getAndroidKeepAliveStatus,
+  requestAndroidBatteryExemption,
+  startAndroidKeepAlive,
+  stopAndroidKeepAlive,
+} from './lib/androidKeepAlive';
 import {
   flushOfflineQueue,
   getOfflineQueue,
@@ -16,19 +25,36 @@ import {
   loadBootstrapCache,
   saveBootstrapCache,
 } from './lib/offlineSync';
-import { buildWsUrl } from './lib/serverConnection';
+import {
+  buildWsUrl,
+  getCustomServerBaseUrl,
+  isElectronApp,
+  isNativeCapacitorLocalOrigin,
+} from './lib/serverConnection';
+import {
+  isStandaloneToken,
+  loadStandaloneBootstrap,
+  saveStandaloneBootstrap,
+  updateStandalonePrefs,
+} from './lib/standaloneMode';
 import {
   DEFAULT_CALENDAR_SOUND_ID,
   DEFAULT_NOTIF_DURATION_SEC,
   installAudioUnlockListener,
 } from './lib/soundCatalog';
 import { useOnlineStatus, usePWAInstall } from './lib/usePWAInstall';
+import { fetchLatestUpdates } from './lib/updater';
+import type { LatestUpdatesResponse } from './lib/updater';
 import { CalculatorModal } from './components/CalculatorModal';
 import { ChatPanel } from './components/ChatPanel';
+import { FirstRunTailscaleModal } from './components/FirstRunTailscaleModal';
 import { HelpdeskModal } from './components/HelpdeskModal';
 import { LoginScreen } from './components/LoginScreen';
 import { PreferencesModal } from './components/PreferencesModal';
+import { SessionActionModal } from './components/SessionActionModal';
 import { SidebarNav } from './components/SidebarNav';
+import { TutorialOverlay } from './components/TutorialOverlay';
+import { UpdateBanner } from './components/UpdateBanner';
 import { AccountingModule } from './modules/AccountingModule';
 import { AdminModule } from './modules/AdminModule';
 import { CalendarModule } from './modules/CalendarModule';
@@ -37,12 +63,20 @@ import { FilesModule } from './modules/FilesModule';
 import { GimnasioModule } from './modules/GimnasioModule';
 import { PosModule } from './modules/PosModule';
 import { RestaurantModule } from './modules/RestaurantModule';
+import { UpdatesModule } from './modules/UpdatesModule';
 import { UserPanelModule } from './modules/UserPanelModule';
+import {
+  DEFAULT_GLOBAL_UI,
+  applyThemeToDocument,
+  resolveEffectiveColorTheme,
+  resolveEffectiveSeasonalTheme,
+} from './lib/themes';
 import type {
   AlertItem,
   BootstrapData,
   CalendarEvent,
   ChatMessage,
+  GlobalUiConfig,
   ModuleKey,
   PostItNote,
   PublicCompany,
@@ -72,17 +106,33 @@ export default function App() {
   const [chatOpen, setChatOpen] = useState(false);
   const [activeChat, setActiveChat] = useState<string | null>(null);
   const [incomingChatMsgs, setIncomingChatMsgs] = useState<ChatMessage[]>([]);
+  const [incomingTyping, setIncomingTyping] = useState<{
+    emisor: string;
+    destino: string;
+    typing: boolean;
+    ts: number;
+  } | null>(null);
+  const [incomingReadReceipt, setIncomingReadReceipt] = useState<{
+    conversacion: string;
+    lector: string;
+    ts: number;
+  } | null>(null);
   const [calcOpen, setCalcOpen] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
+  const [previewPrefs, setPreviewPrefs] = useState<UserPreferences | null>(null);
   const [helpdeskOpen, setHelpdeskOpen] = useState(false);
-  const [breakModalOpen, setBreakModalOpen] = useState(false);
-  const [breakReason, setBreakReason] = useState('Salida a Comer');
+  const [sessionModalOpen, setSessionModalOpen] = useState(false);
+  const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [tutorialSection, setTutorialSection] = useState<string | null>(null);
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>(() =>
     getNotificationPermissionState()
   );
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [pendingOfflineCount, setPendingOfflineCount] = useState(0);
   const [syncingOffline, setSyncingOffline] = useState(false);
+  const [serverReachable, setServerReachable] = useState(true);
+  const [latestUpdates, setLatestUpdates] = useState<LatestUpdatesResponse | null>(null);
+  const [canManageUpdates, setCanManageUpdates] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -90,9 +140,12 @@ export default function App() {
   const stateRef = useRef<BootstrapData | null>(null);
   const lastCompanyIdRef = useRef<string | null>(null);
   const prevOnlineRef = useRef<boolean>(isOnline);
+  const aiNoticeShownRef = useRef<boolean>(false);
+  const tutorialAutoShownRef = useRef<boolean>(false);
 
   useEffect(() => {
     installAudioUnlockListener();
+    void syncNotificationPermissionState().then((perm) => setNotifPermission(perm));
   }, []);
 
   const notify = useCallback(
@@ -120,8 +173,9 @@ export default function App() {
     []
   );
 
-  // Apply light/dark theme to <html>
-  const currentTheme = state?.me?.prefs?.tema || 'dark';
+  // Apply light/dark + 10 themes + per-user custom theme + Mexico holiday themes
+  const effectivePrefs = previewPrefs || state?.me?.prefs || {};
+  const currentTheme = effectivePrefs.tema || 'dark';
   useEffect(() => {
     stateRef.current = state;
     currentUserNameRef.current = state?.me?.nombre;
@@ -132,9 +186,33 @@ export default function App() {
     }
   }, [state]);
 
+  const effectiveGlobalUi: GlobalUiConfig = state?.globalUi || DEFAULT_GLOBAL_UI;
+  const effectiveColorTheme = useMemo(
+    () => resolveEffectiveColorTheme(effectivePrefs.color_theme, effectiveGlobalUi),
+    [effectivePrefs.color_theme, effectiveGlobalUi]
+  );
+  const effectiveSeasonalTheme = useMemo(
+    () => resolveEffectiveSeasonalTheme(effectiveGlobalUi),
+    [effectiveGlobalUi]
+  );
+
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', currentTheme !== 'light');
-  }, [currentTheme]);
+    applyThemeToDocument(currentTheme, effectiveColorTheme, effectiveSeasonalTheme, {
+      customTheme: effectivePrefs.custom_theme,
+      forceGlobalColor: Boolean(effectiveGlobalUi.forceGlobalColorTheme && effectiveGlobalUi.globalColorTheme),
+      useSeasonalColors: Boolean(effectivePrefs.usar_colores_festivos),
+      seasonalMode: effectiveGlobalUi.seasonalMode,
+    });
+  }, [
+    currentTheme,
+    effectiveColorTheme,
+    effectiveSeasonalTheme,
+    effectivePrefs.custom_theme,
+    effectivePrefs.usar_colores_festivos,
+    effectiveGlobalUi.forceGlobalColorTheme,
+    effectiveGlobalUi.globalColorTheme,
+    effectiveGlobalUi.seasonalMode,
+  ]);
 
   // Guard active module against company rented activity or user permissions
   useEffect(() => {
@@ -163,8 +241,40 @@ export default function App() {
         (!isAdmin && !uMods.gimnasio && !uMods.gimnasio_coach && !uMods.gimnasio_cliente))
     ) {
       setActiveModule('inicio');
+    } else if (activeModule === 'actualizaciones' && !canManageUpdates) {
+      setActiveModule('inicio');
     }
-  }, [state, activeModule]);
+  }, [state, activeModule, canManageUpdates]);
+
+  const refreshLatestUpdates = useCallback(async () => {
+    if (!token || isNativeCapacitorLocalOrigin() || isStandaloneToken(token)) return;
+    try {
+      const info = await fetchLatestUpdates();
+      setLatestUpdates(info);
+      setCanManageUpdates(Boolean(info.canManage));
+    } catch {
+      // Ignore transient network errors when checking updates
+    }
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) {
+      setLatestUpdates(null);
+      setCanManageUpdates(false);
+      return;
+    }
+    void refreshLatestUpdates();
+  }, [token, refreshLatestUpdates]);
+
+  useEffect(() => {
+    if (!token) return;
+    const mins = latestUpdates?.settings?.autoCheckIntervalMinutes ?? 10;
+    const intervalMs = Math.max(60_000, Math.min(24 * 60 * 60_000, mins * 60_000));
+    const timer = window.setInterval(() => {
+      if (navigator.onLine) void refreshLatestUpdates();
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [token, latestUpdates?.settings?.autoCheckIntervalMinutes, refreshLatestUpdates]);
 
   useEffect(() => {
     const handler = (ev: Event) => {
@@ -179,8 +289,21 @@ export default function App() {
 
   const loadBootstrap = useCallback(async () => {
     setLoadingBoot(true);
+    if (isStandaloneToken(getAuthToken())) {
+      const localBoot = loadStandaloneBootstrap();
+      if (localBoot) {
+        lastCompanyIdRef.current = localBoot.company.id;
+        setServerReachable(false);
+        setPendingOfflineCount(getOfflineQueue(localBoot.company.id).length);
+        setState(localBoot);
+        void ensureAndroidNotificationChannels();
+        setLoadingBoot(false);
+        return;
+      }
+    }
     try {
       const boot = await apiRequest<BootstrapData>('/api/bootstrap');
+      setServerReachable(true);
       saveBootstrapCache(boot.company.id, boot);
       lastCompanyIdRef.current = boot.company.id;
       setPendingOfflineCount(getOfflineQueue(boot.company.id).length);
@@ -194,10 +317,16 @@ export default function App() {
       if (isPureGymMember) {
         setActiveModule((curr) => (curr === 'inicio' ? 'gimnasio' : curr));
       }
+      if (!boot.me.prefs?.tutorial_seen && !tutorialAutoShownRef.current) {
+        tutorialAutoShownRef.current = true;
+        setTutorialSection(null);
+        setTutorialOpen(true);
+      }
       void ensureAndroidNotificationChannels();
     } catch (err) {
       let cached: BootstrapData | null = null;
       if (isOfflineNetworkError(err)) {
+        setServerReachable(false);
         const rememberedRaw = (() => {
           try {
             return localStorage.getItem('cistek_remembered_company');
@@ -260,10 +389,62 @@ export default function App() {
   useEffect(() => {
     const becameOnline = !prevOnlineRef.current && isOnline;
     prevOnlineRef.current = isOnline;
-    if (token && isOnline && (becameOnline || pendingOfflineCount > 0) && state?.company?.id) {
+    if (token && isOnline && (becameOnline || (serverReachable && pendingOfflineCount > 0)) && state?.company?.id) {
       void syncPendingOperations();
     }
-  }, [isOnline, token, state?.company?.id, pendingOfflineCount, syncPendingOperations]);
+  }, [isOnline, serverReachable, token, state?.company?.id, pendingOfflineCount, syncPendingOperations]);
+
+  // Electron local server: upload backup to Google before quitting
+  useEffect(() => {
+    const desktop = window.cistekDesktop;
+    if (!desktop?.onBeforeQuitBackup || !desktop?.notifyBeforeQuitDone) return;
+    const unsubscribe = desktop.onBeforeQuitBackup(async () => {
+      try {
+        const curr = stateRef.current;
+        const canBackup =
+          curr &&
+          (curr.me.role === 'admin' || curr.me.role === 'creador') &&
+          hasConfiguredFirestore &&
+          navigator.onLine &&
+          !getCustomServerBaseUrl() &&
+          Boolean(getSignedInGoogleEmail());
+        if (canBackup && curr) {
+          await Promise.race([
+            uploadCompanyBackupToCloud(curr.company, curr.me.nombre).catch(() => null),
+            new Promise((resolve) => window.setTimeout(resolve, 5000)),
+          ]);
+        }
+      } finally {
+        desktop.notifyBeforeQuitDone?.();
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  // Electron local server: periodic automatic cloud backup every 10 minutes
+  const backupCompanyId = state?.company?.id;
+  const backupRole = state?.me?.role;
+  const backupUser = state?.me?.nombre;
+  useEffect(() => {
+    if (
+      !token ||
+      !backupCompanyId ||
+      !isElectronApp() ||
+      !hasConfiguredFirestore ||
+      Boolean(getCustomServerBaseUrl()) ||
+      (backupRole !== 'admin' && backupRole !== 'creador')
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const curr = stateRef.current;
+      if (!curr || !navigator.onLine || !getSignedInGoogleEmail()) return;
+      void uploadCompanyBackupToCloud(curr.company, backupUser || curr.me.nombre).catch(() => {
+        // Silent retry on next interval
+      });
+    }, 10 * 60_000);
+    return () => window.clearInterval(timer);
+  }, [token, backupCompanyId, backupRole, backupUser]);
 
   // Client-side Calendar Alarm Backup Watcher (handles local/offline reminders seamlessly)
   useEffect(() => {
@@ -314,19 +495,48 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [token, notify]);
 
-  // WebSocket Real-Time Engine
+  // WebSocket Real-Time Engine + Heartbeat + Mobile Background Reconnect
   useEffect(() => {
     if (!token) return;
     let unmounted = false;
+    let lastActivityTs = Date.now();
+    let heartbeatTimer: number | null = null;
+
+    if (!isStandaloneToken(token)) {
+      void startAndroidKeepAlive();
+    }
 
     const connect = () => {
-      if (unmounted) return;
-      const ws = new WebSocket(buildWsUrl(token));
+      if (unmounted || isNativeCapacitorLocalOrigin() || isStandaloneToken(token)) return;
+      if (reconnectTimerRef.current) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (wsRef.current && wsRef.current.readyState === WebSocket.CONNECTING) {
+        return;
+      }
+      try {
+        wsRef.current?.close();
+      } catch {
+        // Ignore previous socket close error
+      }
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(buildWsUrl(token));
+      } catch {
+        if (!unmounted) {
+          reconnectTimerRef.current = window.setTimeout(connect, 5000);
+        }
+        return;
+      }
       wsRef.current = ws;
 
       ws.onmessage = (ev) => {
+        if (wsRef.current !== ws) return;
+        lastActivityTs = Date.now();
         try {
           const { event, payload } = JSON.parse(ev.data) as { event: string; payload: unknown };
+          if (event === 'pong') return;
           setState((prev) => {
             if (!prev) return prev;
             switch (event) {
@@ -356,6 +566,11 @@ export default function App() {
                 return { ...prev, almacen: payload as BootstrapData['almacen'] };
               case 'actualizar_inventario':
                 return { ...prev, inventario: payload as BootstrapData['inventario'] };
+              case 'actualizar_movimientos_inventario':
+                return {
+                  ...prev,
+                  movimientosInventario: payload as BootstrapData['movimientosInventario'],
+                };
               case 'actualizar_clientes':
                 return { ...prev, clientes: payload as BootstrapData['clientes'] };
               case 'actualizar_proveedores':
@@ -434,6 +649,15 @@ export default function App() {
                 }
                 return { ...prev, chatSidebar: nextSidebar, noLeidos: nextUnread };
               }
+              case 'chat_mensaje_actualizado': {
+                const updated = payload as ChatMessage;
+                return {
+                  ...prev,
+                  chatSidebar: prev.chatSidebar.map((m) => (m.id === updated.id ? updated : m)),
+                };
+              }
+              case 'global_ui_updated':
+                return { ...prev, globalUi: payload as GlobalUiConfig };
               default:
                 return prev;
             }
@@ -441,18 +665,48 @@ export default function App() {
 
           const currPrefs = stateRef.current?.me?.prefs;
           const myName = currentUserNameRef.current;
-          const myRole = stateRef.current?.me?.role;
-          const isAdmin = myRole === 'admin' || myRole === 'creador';
 
-          if (event === 'recibir_alerta_sonido') {
+          if (event === 'chat_mensaje_actualizado') {
+            const updated = payload as ChatMessage;
+            setIncomingChatMsgs((curr) => [...curr.slice(-40), updated]);
+          } else if (event === 'chat_escribiendo') {
+            const info = payload as { emisor: string; destino: string; typing: boolean };
+            if (info?.emisor && info.emisor !== myName) {
+              setIncomingTyping({ ...info, ts: Date.now() });
+            }
+          } else if (event === 'chat_leido') {
+            const info = payload as { conversacion: string; lector: string };
+            if (info?.conversacion) {
+              setIncomingReadReceipt({ ...info, ts: Date.now() });
+            }
+          } else if (event === 'global_ui_updated') {
+            notify(
+              'Apariencia Global Actualizada',
+              'El creador actualizó el dashboard o tema para todas las empresas.',
+              'info'
+            );
+          } else if (event === 'chat_ia_creado') {
+            const info = payload as { summary?: string; kind?: ToastItem['kind'] };
+            if (info?.summary) {
+              notify('Planificación IA', info.summary, info.kind || 'info');
+            }
+          } else if (event === 'chat_ia_aviso') {
+            const info = payload as { message?: string };
+            if (info?.message && !aiNoticeShownRef.current) {
+              aiNoticeShownRef.current = true;
+              notify('Chat IA', info.message, 'info');
+            }
+          } else if (event === 'backup_restaurado') {
+            notify('Respaldo Restaurado', 'Los datos de la empresa se actualizaron desde un respaldo.', 'info');
+            void loadBootstrap();
+          } else if (event === 'recibir_alerta_sonido') {
             const al = payload as AlertItem;
             const destLower = (al.destinatarios || []).map((d) => d.toLowerCase());
             const isForMe =
-              isAdmin ||
               !myName ||
               destLower.includes('general') ||
               destLower.includes(myName.toLowerCase()) ||
-              al.emisor === myName;
+              al.emisor.toLowerCase() === myName.toLowerCase();
             if (isForMe) {
               notify(`Alerta (${al.prioridad}) · ${al.emisor}`, al.asunto, 'alert');
               void dispatchSystemNotification({
@@ -528,6 +782,27 @@ export default function App() {
                 tag: `chat-${msg.emisor}`,
               });
             }
+          } else if (event === 'sistema_actualizacion_disponible') {
+            const upd = payload as LatestUpdatesResponse;
+            if (upd && upd.latest) {
+              setLatestUpdates((prev) => ({
+                ...upd,
+                canManage: prev?.canManage ?? upd.canManage,
+              }));
+              if (upd.triggeredRelease) {
+                notify(
+                  `Nueva actualización v${upd.triggeredRelease.version}`,
+                  `Se publicó una versión para ${
+                    upd.triggeredRelease.platform === 'windows'
+                      ? 'PC Windows'
+                      : upd.triggeredRelease.platform === 'android'
+                      ? 'Android'
+                      : 'Web'
+                  }.`,
+                  'info'
+                );
+              }
+            }
           }
         } catch {
           // Ignore malformed ws frames
@@ -535,26 +810,96 @@ export default function App() {
       };
 
       ws.onopen = () => {
+        if (wsRef.current !== ws) return;
+        lastActivityTs = Date.now();
+        setServerReachable(true);
         const companyId = lastCompanyIdRef.current;
         if (companyId && getOfflineQueue(companyId).length > 0 && navigator.onLine) {
           void syncPendingOperations();
         }
       };
 
+      ws.onerror = () => {
+        if (wsRef.current !== ws) return;
+        try {
+          ws.close();
+        } catch {
+          // Ignore close error
+        }
+      };
+
       ws.onclose = () => {
-        if (!unmounted) {
+        if (!unmounted && wsRef.current === ws) {
+          setServerReachable(false);
           reconnectTimerRef.current = window.setTimeout(connect, 3000);
         }
       };
     };
 
+    const sendHeartbeat = () => {
+      if (unmounted || isNativeCapacitorLocalOrigin() || isStandaloneToken(token)) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        connect();
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) {
+        // Detect silently dropped Wi-Fi/cellular sockets
+        if (Date.now() - lastActivityTs > 65_000) {
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+          connect();
+          return;
+        }
+        try {
+          ws.send(JSON.stringify({ event: 'ping' }));
+        } catch {
+          connect();
+        }
+      }
+    };
+
+    const handleResumeOrOnline = () => {
+      if (unmounted || isNativeCapacitorLocalOrigin() || isStandaloneToken(token)) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN || Date.now() - lastActivityTs > 40_000) {
+        connect();
+      } else {
+        try {
+          ws.send(JSON.stringify({ event: 'ping' }));
+        } catch {
+          connect();
+        }
+      }
+      // Pull any alerts/messages missed while minimized or offline
+      void loadBootstrap();
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        handleResumeOrOnline();
+      }
+    };
+
     connect();
+    heartbeatTimer = window.setInterval(sendHeartbeat, 25_000);
+    window.addEventListener('online', handleResumeOrOnline);
+    window.addEventListener('pageshow', handleResumeOrOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+
     return () => {
       unmounted = true;
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
+      if (heartbeatTimer) window.clearInterval(heartbeatTimer);
+      window.removeEventListener('online', handleResumeOrOnline);
+      window.removeEventListener('pageshow', handleResumeOrOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
       wsRef.current?.close();
     };
-  }, [token, notify, syncPendingOperations]);
+  }, [token, notify, syncPendingOperations, loadBootstrap]);
 
   const handleAuthenticated = (newToken: string, comp: PublicCompany, _user: PublicUser) => {
     lastCompanyIdRef.current = comp.id;
@@ -563,6 +908,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    void stopAndroidKeepAlive();
     wsRef.current?.close();
     void logoutGoogle();
     setAuthToken(null);
@@ -593,20 +939,56 @@ export default function App() {
   const layoutMode = me.prefs?.layout || 'layout-left';
   const myBreak = state.breaks[me.nombre];
 
-  const desktopLayoutClass =
-    layoutMode === 'layout-right'
-      ? 'lg:flex-row-reverse'
-      : layoutMode === 'layout-bottom'
-      ? 'lg:flex-col-reverse'
-      : 'lg:flex-row';
+  const activeDashLayout = effectiveGlobalUi.dashboardLayout || 'clasico';
+  const isTopMenuDash = activeDashLayout === 'ejecutivo' || activeDashLayout === 'compacto';
+  const isChatDocked = Boolean(me.prefs?.chat_docked);
+  const desktopLayoutClass = isTopMenuDash
+    ? 'lg:flex-col'
+    : layoutMode === 'layout-right'
+    ? 'lg:flex-row-reverse'
+    : layoutMode === 'layout-bottom'
+    ? 'lg:flex-col-reverse'
+    : 'lg:flex-row';
 
   const handleSavePrefs = async (newPrefs: UserPreferences) => {
+    if (isStandaloneToken(token)) {
+      const savedLocal = updateStandalonePrefs(newPrefs);
+      setPreviewPrefs(null);
+      setState((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev, me: { ...prev.me, prefs: savedLocal } };
+        saveStandaloneBootstrap(next);
+        return next;
+      });
+      notify('Preferencias Guardadas', 'Tu tema y configuración quedaron guardados en este Android.');
+      return;
+    }
     const saved = await apiRequest<UserPreferences>('/api/preferences', {
       method: 'POST',
       body: JSON.stringify(newPrefs),
     });
+    setPreviewPrefs(null);
     setState((prev) => (prev ? { ...prev, me: { ...prev.me, prefs: saved } } : prev));
-    notify('Preferencias Guardadas', 'Sonidos y visibilidad de notificaciones actualizados.');
+    notify('Preferencias Guardadas', 'Tu tema y configuración quedaron guardados para todas tus sesiones.');
+  };
+
+  const handleToggleChatDocked = async () => {
+    const nextDocked = !me.prefs?.chat_docked;
+    const nextPrefs: UserPreferences = { ...(me.prefs || {}), chat_docked: nextDocked };
+    setState((prev) => (prev ? { ...prev, me: { ...prev.me, prefs: nextPrefs } } : prev));
+    if (nextDocked) setChatOpen(true);
+    if (isStandaloneToken(token)) {
+      updateStandalonePrefs(nextPrefs);
+      return;
+    }
+    try {
+      await apiRequest<UserPreferences>('/api/preferences', {
+        method: 'POST',
+        body: JSON.stringify(nextPrefs),
+      });
+    } catch {
+      // Keep local preference active if offline
+    }
   };
 
   const handleRequestNotifications = async () => {
@@ -614,9 +996,14 @@ export default function App() {
     setNotifPermission(result.permission);
     setWakeLockActive(result.wakeLockActive);
     if (result.permission === 'granted') {
+      void startAndroidKeepAlive();
+      const kaStatus = await getAndroidKeepAliveStatus();
+      if (kaStatus && !kaStatus.batteryOptimizationIgnored) {
+        await requestAndroidBatteryExemption();
+      }
       notify(
         'Notificaciones Activas',
-        'El dispositivo vibrará y mostrará mensajes, calendario y alertas incluso bloqueado.'
+        'El dispositivo vibrará, mantendrá la conexión al minimizarse y mostrará mensajes, calendario y alertas incluso bloqueado.'
       );
     } else if (result.permission === 'denied') {
       notify(
@@ -674,7 +1061,7 @@ export default function App() {
 
   return (
     <div
-      className={`flex min-h-screen flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 ${desktopLayoutClass}`}
+      className={`cistek-app-shell flex min-h-screen flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 ${desktopLayoutClass}`}
       style={
         sys.fondo_estacional
           ? {
@@ -694,22 +1081,44 @@ export default function App() {
         unreadTotal={unreadTotal}
         notifPermission={notifPermission}
         wakeLockActive={wakeLockActive}
+        dashboardLayout={activeDashLayout}
+        seasonalTheme={effectiveSeasonalTheme}
         onRequestNotifications={handleRequestNotifications}
         onToggleWakeLock={handleToggleWakeLock}
         onOpenChat={() => setChatOpen(true)}
         onOpenPreferences={() => setPrefsOpen(true)}
-        onOpenBreak={() => setBreakModalOpen(true)}
+        onOpenSessionMenu={() => setSessionModalOpen(true)}
         onOpenHelpdesk={() => setHelpdeskOpen(true)}
-        onLogout={handleLogout}
+        canManageUpdates={canManageUpdates}
       />
 
-      <main className="min-w-0 flex-1 overflow-y-auto px-3 py-4 pb-24 sm:px-6 sm:py-6 lg:pb-8">
-        {!isOnline && (
+      <div className={isTopMenuDash ? 'flex min-w-0 flex-1 overflow-hidden' : 'contents'}>
+      <main className="cistek-main-canvas min-w-0 flex-1 overflow-y-auto px-3 py-4 pb-24 sm:px-6 sm:py-6 lg:pb-8">
+        {effectiveSeasonalTheme && (
+          <div
+            className="mb-4 overflow-hidden rounded-xl border border-white/20 shadow-sm"
+            style={{ background: effectiveSeasonalTheme.bannerGradient }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-black/35 px-4 py-2 text-white backdrop-blur-[2px]">
+              <div className="flex items-center gap-2 text-xs font-bold tracking-wide sm:text-sm">
+                <span className="text-base leading-none">{effectiveSeasonalTheme.emoji}</span>
+                <span>{effectiveSeasonalTheme.saludo}</span>
+              </div>
+              <span className="rounded-md bg-white/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-white/95">
+                {effectiveSeasonalTheme.nombre} · {effectiveSeasonalTheme.fechas}
+              </span>
+            </div>
+          </div>
+        )}
+        <UpdateBanner latestData={latestUpdates} onRefreshCheck={refreshLatestUpdates} />
+        {(!isOnline || !serverReachable) && (
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs font-semibold text-amber-700 dark:text-amber-300">
             <div className="flex items-center gap-2">
               <WifiOff className="h-4 w-4 shrink-0" />
               <span>
-                Sin conexión a internet — modo offline activo: puedes seguir cobrando tickets, caja y abonos; se sincronizarán automáticamente al volver la señal.
+                {!isOnline
+                  ? 'Sin conexión a internet — modo offline activo: puedes seguir operando (ventas, caja, notas, calendario y chat); todo se enviará automáticamente al volver la señal.'
+                  : 'Servidor local temporalmente no disponible — tus cambios (ventas, notas, calendario y chat) se guardan en cola y se sincronizarán al reconectar.'}
               </span>
             </div>
             {pendingOfflineCount > 0 && (
@@ -720,7 +1129,7 @@ export default function App() {
           </div>
         )}
 
-        {isOnline && pendingOfflineCount > 0 && (
+        {isOnline && serverReachable && pendingOfflineCount > 0 && (
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/40 bg-blue-500/10 px-4 py-2.5 text-xs font-semibold text-blue-700 dark:text-blue-300">
             <div className="flex items-center gap-2">
               <CloudUpload className="h-4 w-4 shrink-0" />
@@ -746,12 +1155,21 @@ export default function App() {
             username={me.nombre}
             role={me.role}
             users={state.usuarios}
+            onlineUsers={state.onlineUsers}
             alertas={state.alertas}
             botones={state.botones}
             notas={me.notas || []}
+            tareasCal={state.tareasCal}
             prefs={me.prefs || {}}
+            dashboardLayout={effectiveGlobalUi.dashboardLayout}
+            onSelectModule={setActiveModule}
             onLocalAlertAdd={(al) =>
               setState((prev) => (prev ? { ...prev, alertas: [...prev.alertas, al] } : prev))
+            }
+            onLocalNoteAdd={(note) =>
+              setState((prev) =>
+                prev ? { ...prev, me: { ...prev.me, notas: [...(prev.me.notas || []), note] } } : prev
+              )
             }
             notify={notify}
           />
@@ -765,6 +1183,7 @@ export default function App() {
             alertas={state.alertas}
             cuentasEmp={state.cuentasEmp}
             breaks={state.breaks}
+            tareasCal={state.tareasCal}
             onEmailLinked={(updatedUser) =>
               setState((prev) => (prev ? { ...prev, me: updatedUser } : prev))
             }
@@ -775,6 +1194,7 @@ export default function App() {
         {activeModule === 'archivos' && (
           <FilesModule
             companyId={company.id}
+            username={me.nombre}
             role={me.role}
             folders={state.almacen}
             notify={notify}
@@ -783,9 +1203,14 @@ export default function App() {
 
         {activeModule === 'calendario' && (
           <CalendarModule
+            companyId={company.id}
+            username={me.nombre}
             events={state.tareasCal}
             users={state.usuarios}
             prefs={me.prefs || {}}
+            onLocalEventAdd={(ev) =>
+              setState((prev) => (prev ? { ...prev, tareasCal: [...prev.tareasCal, ev] } : prev))
+            }
             notify={notify}
           />
         )}
@@ -804,6 +1229,7 @@ export default function App() {
             cotizaciones={state.cotizaciones}
             compras={state.compras}
             cuentasClientes={state.cuentasClientes}
+            movimientosInventario={state.movimientosInventario || []}
             onLocalBootstrapUpdate={(updater) =>
               setState((prev) => (prev ? updater(prev) : prev))
             }
@@ -862,16 +1288,87 @@ export default function App() {
             user={me}
             sys={sys}
             auditoria={state.auditoria}
+            globalUi={effectiveGlobalUi}
+            onGlobalUiUpdated={(cfg) =>
+              setState((prev) => (prev ? { ...prev, globalUi: cfg } : prev))
+            }
             onSavePrefs={handleSavePrefs}
             onCompanyUpdated={(partial) =>
               setState((prev) =>
                 prev ? { ...prev, company: { ...prev.company, ...partial } } : prev
               )
             }
+            onOpenTutorial={(secId) => {
+              setTutorialSection(secId ?? null);
+              setTutorialOpen(true);
+            }}
             notify={notify}
           />
         )}
+
+        {activeModule === 'actualizaciones' && canManageUpdates && (
+          <UpdatesModule
+            notify={(title, msg, kind) => notify(title, msg, kind)}
+            onRefreshLatest={refreshLatestUpdates}
+          />
+        )}
       </main>
+
+      {/* DOCKED ALWAYS-VISIBLE CHAT (Desktop lg+) */}
+      {isChatDocked && (
+        <div className="hidden lg:flex lg:shrink-0">
+          <ChatPanel
+            open
+            docked
+            dashboardLayout={activeDashLayout}
+            chatStyle={effectivePrefs.chat_style || 'moderno'}
+            companyId={company.id}
+            currentUser={me.nombre}
+            currentRole={me.role}
+            users={state.usuarios}
+            onlineUsers={state.onlineUsers}
+            chatSidebar={state.chatSidebar}
+            noLeidos={state.noLeidos}
+            activeChat={activeChat || 'GENERAL'}
+            chatFontSize={me.prefs?.chat_size || 13}
+            incomingMessages={incomingChatMsgs}
+            incomingTyping={incomingTyping}
+            incomingReadReceipt={incomingReadReceipt}
+            onToggleDock={() => void handleToggleChatDocked()}
+            onSendTyping={(destino, typing) => {
+              try {
+                if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+                  wsRef.current.send(JSON.stringify({ event: 'typing', destino, typing }));
+                }
+              } catch {
+                // Ignore transient socket error
+              }
+            }}
+            gymOnlyMode={Boolean(
+              me.modulos?.gimnasio_cliente ||
+                (me.role !== 'admin' &&
+                  me.role !== 'creador' &&
+                  me.modulos?.gimnasio_coach &&
+                  !me.modulos?.punto_venta &&
+                  !me.modulos?.restaurante &&
+                  !me.modulos?.contabilidad) ||
+                (company.id !== 'master' &&
+                  (company.modulos?.gimnasio || company.renta?.gimnasio?.activa) &&
+                  !company.modulos?.punto_venta &&
+                  !company.modulos?.restaurante)
+            )}
+            onClose={() => void handleToggleChatDocked()}
+            onSelectChat={setActiveChat}
+            onClearUnread={(conv) =>
+              setState((prev) =>
+                prev ? { ...prev, noLeidos: { ...prev.noLeidos, [conv]: 0 } } : prev
+              )
+            }
+            notify={notify}
+          />
+        </div>
+      )}
+      </div>
 
       {/* FLOATING TOOLS (PC & ANDROID) */}
       <div className="fixed bottom-20 right-4 z-40 flex flex-col gap-2.5 lg:bottom-5 lg:right-5 lg:gap-3">
@@ -883,19 +1380,21 @@ export default function App() {
         >
           <Calculator className="h-5 w-5 lg:h-6 lg:w-6" />
         </button>
-        <button
-          type="button"
-          onClick={() => setChatOpen(true)}
-          aria-label="Abrir Mensajería"
-          className="relative hidden h-12 w-12 items-center justify-center rounded-2xl bg-blue-600 text-white shadow-lg hover:bg-blue-700 lg:flex lg:h-[54px] lg:w-[54px] lg:rounded-full"
-        >
-          <MessageSquare className="h-5 w-5 lg:h-6 lg:w-6" />
-          {unreadTotal > 0 && (
-            <span className="absolute -right-1 -top-1 rounded-full bg-red-600 px-1.5 text-[10px] font-bold text-white tabular-nums">
-              {unreadTotal}
-            </span>
-          )}
-        </button>
+        {!isChatDocked && (
+          <button
+            type="button"
+            onClick={() => setChatOpen(true)}
+            aria-label="Abrir Mensajería"
+            className="relative hidden h-12 w-12 items-center justify-center rounded-2xl bg-blue-600 text-white shadow-lg hover:bg-blue-700 lg:flex lg:h-[54px] lg:w-[54px] lg:rounded-full"
+          >
+            <MessageSquare className="h-5 w-5 lg:h-6 lg:w-6" />
+            {unreadTotal > 0 && (
+              <span className="absolute -right-1 -top-1 rounded-full bg-red-600 px-1.5 text-[10px] font-bold text-white tabular-nums">
+                {unreadTotal}
+              </span>
+            )}
+          </button>
+        )}
       </div>
 
       {/* VISIBLE PERSISTENT NOTIFICATION BANNER STACK (WINDOWS & ANDROID) */}
@@ -942,8 +1441,28 @@ export default function App() {
       <PreferencesModal
         open={prefsOpen}
         prefs={me.prefs || {}}
+        company={company}
+        username={me.nombre}
+        role={me.role}
+        globalUi={effectiveGlobalUi}
+        onPreviewPrefs={(next) => setPreviewPrefs(next)}
         onSave={handleSavePrefs}
-        onClose={() => setPrefsOpen(false)}
+        onBackupRestored={() => void loadBootstrap()}
+        onOpenTutorial={(secId) => {
+          setTutorialSection(secId ?? null);
+          setTutorialOpen(true);
+        }}
+        notify={(title, msg) => notify(title, msg)}
+        onClose={() => {
+          setPreviewPrefs(null);
+          setPrefsOpen(false);
+        }}
+      />
+
+      <FirstRunTailscaleModal
+        company={company}
+        userRole={me.role}
+        onNotify={(title, msg) => notify(title, msg)}
       />
 
       <HelpdeskModal
@@ -961,7 +1480,10 @@ export default function App() {
       />
 
       <ChatPanel
-        open={chatOpen}
+        open={chatOpen && !isChatDocked}
+        docked={false}
+        dashboardLayout={activeDashLayout}
+        chatStyle={effectivePrefs.chat_style || 'moderno'}
         companyId={company.id}
         currentUser={me.nombre}
         currentRole={me.role}
@@ -972,6 +1494,31 @@ export default function App() {
         activeChat={activeChat}
         chatFontSize={me.prefs?.chat_size || 13}
         incomingMessages={incomingChatMsgs}
+        incomingTyping={incomingTyping}
+        incomingReadReceipt={incomingReadReceipt}
+        onToggleDock={() => void handleToggleChatDocked()}
+        onSendTyping={(destino, typing) => {
+          try {
+            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+              wsRef.current.send(JSON.stringify({ event: 'typing', destino, typing }));
+            }
+          } catch {
+            // Ignore transient socket error
+          }
+        }}
+        gymOnlyMode={Boolean(
+          me.modulos?.gimnasio_cliente ||
+            (me.role !== 'admin' &&
+              me.role !== 'creador' &&
+              me.modulos?.gimnasio_coach &&
+              !me.modulos?.punto_venta &&
+              !me.modulos?.restaurante &&
+              !me.modulos?.contabilidad) ||
+            (company.id !== 'master' &&
+              (company.modulos?.gimnasio || company.renta?.gimnasio?.activa) &&
+              !company.modulos?.punto_venta &&
+              !company.modulos?.restaurante)
+        )}
         onClose={() => setChatOpen(false)}
         onSelectChat={setActiveChat}
         onClearUnread={(conv) =>
@@ -982,65 +1529,56 @@ export default function App() {
         notify={notify}
       />
 
-      {breakModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
-            <div className="mb-3 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-amber-600">
-                <Coffee className="h-5 w-5" />
-                <h3 className="font-bold text-slate-900 dark:text-white">Control de Break</h3>
-              </div>
-              <button type="button" onClick={() => setBreakModalOpen(false)}>
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            {myBreak ? (
-              <div className="space-y-4">
-                <p className="text-sm text-slate-600 dark:text-slate-300">
-                  En pausa por <strong>{myBreak.motivo}</strong> desde las {myBreak.hora_salida}.
-                </p>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await apiRequest('/api/breaks/end', { method: 'POST' });
-                    setBreakModalOpen(false);
-                    notify('Turno Reanudado', 'Has regresado de tu break.');
-                  }}
-                  className="min-h-[44px] w-full rounded-xl bg-emerald-600 text-sm font-semibold text-white hover:bg-emerald-700"
-                >
-                  Registrar Regreso a Turno
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <select
-                  value={breakReason}
-                  onChange={(e) => setBreakReason(e.target.value)}
-                  className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
-                >
-                  <option value="Salida a Comer">Salida a Comer</option>
-                  <option value="Descanso Corto">Descanso Corto (15 min)</option>
-                  <option value="Diligencia Externa">Diligencia Externa</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await apiRequest('/api/breaks/start', {
-                      method: 'POST',
-                      body: JSON.stringify({ motivo: breakReason }),
-                    });
-                    setBreakModalOpen(false);
-                    notify('Break Iniciado', `Motivo: ${breakReason}`);
-                  }}
-                  className="min-h-[44px] w-full rounded-xl bg-amber-600 text-sm font-semibold text-white hover:bg-amber-700"
-                >
-                  Iniciar Break
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+      <SessionActionModal
+        open={sessionModalOpen}
+        myBreak={myBreak}
+        onStartBreak={async (motivo) => {
+          await apiRequest('/api/breaks/start', {
+            method: 'POST',
+            body: JSON.stringify({ motivo }),
+          });
+          notify('Break Iniciado', `Motivo: ${motivo}`);
+        }}
+        onEndBreak={async () => {
+          await apiRequest('/api/breaks/end', { method: 'POST' });
+          notify('Turno Reanudado', 'Has regresado de tu break.');
+        }}
+        onLogout={() => {
+          setSessionModalOpen(false);
+          handleLogout();
+        }}
+        onExitApp={() => {
+          setSessionModalOpen(false);
+          if (window.cistekDesktop?.quitApp) {
+            void window.cistekDesktop.quitApp();
+          } else if (window.cistekDesktop?.closeApp) {
+            void window.cistekDesktop.closeApp();
+          } else {
+            handleLogout();
+          }
+        }}
+        onClose={() => setSessionModalOpen(false)}
+      />
+
+      <TutorialOverlay
+        open={tutorialOpen}
+        initialSectionId={tutorialSection}
+        onNavigateModule={(mod) => setActiveModule(mod)}
+        onComplete={() => {
+          setTutorialOpen(false);
+          setTutorialSection(null);
+          if (!me.prefs?.tutorial_seen) {
+            void handleSavePrefs({ ...(me.prefs || {}), tutorial_seen: true });
+          }
+        }}
+        onClose={() => {
+          setTutorialOpen(false);
+          setTutorialSection(null);
+          if (!me.prefs?.tutorial_seen) {
+            void handleSavePrefs({ ...(me.prefs || {}), tutorial_seen: true });
+          }
+        }}
+      />
     </div>
   );
 }

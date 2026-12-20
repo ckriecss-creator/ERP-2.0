@@ -6,11 +6,65 @@
     --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
     --erp-accent: #2563eb;
+    --cistek-accent: #2563eb;
+    --cistek-accent-hover: #1d4ed8;
+    --cistek-accent-soft: rgba(37, 99, 235, 0.14);
+    --cistek-bg: #f8fafc;
+    --cistek-panel: #ffffff;
+    --cistek-card: #ffffff;
+    --cistek-well: #f1f5f9;
+    --cistek-border: #e2e8f0;
+    --cistek-radius: 1rem;
   }
 
+  .dark {
+    --cistek-bg: #020617;
+    --cistek-panel: #0f172a;
+    --cistek-card: #0f172a;
+    --cistek-well: #020617;
+    --cistek-border: #1e293b;
+  }
+
+  html,
   body {
     font-family: var(--font-sans);
+    background-color: var(--cistek-bg);
+    transition: background-color 220ms ease;
+    -webkit-tap-highlight-color: transparent;
   }
+}
+
+.cistek-app-shell {
+  background-color: var(--cistek-bg);
+  transition: background-color 220ms ease;
+}
+
+.cistek-panel-menu,
+.cistek-chat-panel {
+  background-color: var(--cistek-panel);
+  border-color: var(--cistek-border);
+  transition: background-color 220ms ease, border-color 220ms ease;
+}
+
+.cistek-hero-gradient {
+  background: linear-gradient(135deg, var(--cistek-accent) 0%, var(--cistek-accent-hover) 100%);
+}
+
+.cistek-accent-bg {
+  background-color: var(--cistek-accent) !important;
+  color: #ffffff !important;
+}
+
+.cistek-accent-bg:hover {
+  background-color: var(--cistek-accent-hover) !important;
+}
+
+.cistek-accent-text {
+  color: var(--cistek-accent) !important;
+}
+
+.cistek-accent-soft {
+  background-color: var(--cistek-accent-soft) !important;
 }
 
 .tabular-nums {
@@ -19,6 +73,82 @@
 
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* =====================================================================
+   Dynamic Theme Engine (Applies to all 7 dashboards, menu & chat)
+   Unlayered rules intentionally win over Tailwind v4 @layer utilities
+   so every card, well, border, button, and accent updates immediately.
+   ===================================================================== */
+html[data-color-theme]:not([data-color-theme="corporativo"]) .cistek-app-shell {
+  background-color: var(--cistek-bg);
+}
+
+/* Cards & Panels inside dashboards & chat */
+html[data-color-theme]:not([data-color-theme="corporativo"]) .cistek-main-canvas .bg-white,
+html[data-color-theme]:not([data-color-theme="corporativo"]).dark .cistek-main-canvas .dark\:bg-slate-900,
+html[data-color-theme]:not([data-color-theme="corporativo"]) .cistek-chat-panel .bg-white,
+html[data-color-theme]:not([data-color-theme="corporativo"]).dark .cistek-chat-panel .dark\:bg-slate-900 {
+  background-color: var(--cistek-card);
+  transition: background-color 220ms ease, border-color 220ms ease;
+}
+
+/* Recessed Wells, Inputs & Chat Message Canvas */
+html[data-color-theme]:not([data-color-theme="corporativo"]) .cistek-main-canvas .bg-slate-50,
+html[data-color-theme]:not([data-color-theme="corporativo"]).dark .cistek-main-canvas .dark\:bg-slate-950,
+html[data-color-theme]:not([data-color-theme="corporativo"]).dark .cistek-main-canvas .dark\:bg-slate-950\/60,
+html[data-color-theme]:not([data-color-theme="corporativo"]) .cistek-chat-panel .bg-slate-50,
+html[data-color-theme]:not([data-color-theme="corporativo"]).dark .cistek-chat-panel .dark\:bg-slate-950 {
+  background-color: var(--cistek-well);
+}
+
+/* Theme-tinted Borders */
+html[data-color-theme]:not([data-color-theme="corporativo"]) .cistek-main-canvas .border-slate-200,
+html[data-color-theme]:not([data-color-theme="corporativo"]).dark .cistek-main-canvas .dark\:border-slate-800,
+html[data-color-theme]:not([data-color-theme="corporativo"]) .cistek-panel-menu.border-slate-200,
+html[data-color-theme]:not([data-color-theme="corporativo"]).dark .cistek-panel-menu.dark\:border-white\/10,
+html[data-color-theme]:not([data-color-theme="corporativo"]) .cistek-chat-panel.border-slate-200,
+html[data-color-theme]:not([data-color-theme="corporativo"]).dark .cistek-chat-panel.dark\:border-slate-800 {
+  border-color: var(--cistek-border);
+}
+
+/* Primary Accent Colors & Interactive Chrome */
+html[data-color-theme]:not([data-color-theme="corporativo"]) .bg-blue-600 {
+  background-color: var(--cistek-accent);
+}
+
+html[data-color-theme]:not([data-color-theme="corporativo"]) .hover\:bg-blue-700:hover {
+  background-color: var(--cistek-accent-hover);
+}
+
+html[data-color-theme]:not([data-color-theme="corporativo"]) .hover\:bg-blue-600:hover {
+  background-color: var(--cistek-accent);
+}
+
+html[data-color-theme]:not([data-color-theme="corporativo"]) .text-blue-600,
+html[data-color-theme]:not([data-color-theme="corporativo"]) .text-sky-500 {
+  color: var(--cistek-accent);
+}
+
+html[data-color-theme]:not([data-color-theme="corporativo"]).dark .dark\:text-blue-400 {
+  color: var(--cistek-accent);
+  filter: brightness(1.32);
+}
+
+html[data-color-theme]:not([data-color-theme="corporativo"]) .border-blue-500,
+html[data-color-theme]:not([data-color-theme="corporativo"]) .border-blue-600 {
+  border-color: var(--cistek-accent);
+}
+
+html[data-color-theme]:not([data-color-theme="corporativo"]) .bg-blue-500\/10,
+html[data-color-theme]:not([data-color-theme="corporativo"]) .bg-blue-500\/15 {
+  background-color: var(--cistek-accent-soft);
+}
+
+/* Custom User Theme Border Radius Override */
+html[data-color-theme="custom"] .cistek-main-canvas .rounded-2xl,
+html[data-color-theme="custom"] .cistek-main-canvas .rounded-3xl {
+  border-radius: var(--cistek-radius);
 }
 
 @media print {

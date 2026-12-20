@@ -10,137 +10,86 @@ on:
         required: false
         default: ''
 
+permissions:
+  contents: read
+
 jobs:
   build-android-apk:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v5
         with:
           node-version: 22
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Setup Android SDK (API 36)
+        uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 build-tools;35.0.0'
 
       - name: Accept Android SDK Licenses
         run: |
-          SDK_MANAGER=$(command -v sdkmanager || find /usr/local/lib/android/sdk/cmdline-tools -name sdkmanager | head -n 1)
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDK_MANAGER=$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1)
           if [ -n "$SDK_MANAGER" ]; then
-            yes | "$SDK_MANAGER" --licenses || true
+            yes | "$SDK_MANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
           fi
 
-      - name: Install dependencies
-        run: npm install --legacy-peer-deps
+      - name: Install project dependencies
+        run: |
+          rm -f bun.lock bun.lockb
+          npm install --legacy-peer-deps
 
       - name: Build Web Bundle
+        env:
+          VITE_API_URL: ${{ github.event.inputs.server_url }}
         run: npm run build
 
-      - name: Setup Capacitor Android
+      - name: Setup Capacitor Android (pinned 8.x)
         env:
           CAPACITOR_SERVER_URL: ${{ github.event.inputs.server_url }}
         run: |
-          npm install --no-save --legacy-peer-deps @capacitor/core@8.7.1 @capacitor/cli@8.7.1 @capacitor/android@8.7.1 @capacitor/local-notifications@8.3.2
+          npm install --no-save --legacy-peer-deps @capacitor/cli@8.7.1 @capacitor/android@8.7.1
           rm -rf android
           npx cap add android
-          node -e '
-            const fs = require("fs");
-            const path = require("path");
-
-            // 1. AndroidManifest permissions & cleartext traffic for LAN sync
-            const manifestPath = "android/app/src/main/AndroidManifest.xml";
-            let xml = fs.readFileSync(manifestPath, "utf8");
-            const perms = [
-              "android.permission.INTERNET",
-              "android.permission.ACCESS_NETWORK_STATE",
-              "android.permission.VIBRATE",
-              "android.permission.POST_NOTIFICATIONS",
-              "android.permission.WAKE_LOCK",
-              "android.permission.USE_FULL_SCREEN_INTENT",
-              "android.permission.SCHEDULE_EXACT_ALARM",
-              "android.permission.FOREGROUND_SERVICE",
-              "android.permission.RECEIVE_BOOT_COMPLETED",
-              "android.permission.CAMERA",
-              "android.permission.RECORD_AUDIO",
-              "android.permission.MODIFY_AUDIO_SETTINGS"
-            ];
-            const additions = perms
-              .filter(p => !xml.includes(p))
-              .map(p => `    <uses-permission android:name=\"${p}\" />`)
-              .join("\n");
-            if (additions) {
-              xml = xml.replace("<application", additions + "\n    <application");
-            }
-            if (!xml.includes("android:usesCleartextTraffic")) {
-              xml = xml.replace("<application", "<application\n        android:usesCleartextTraffic=\"true\"");
-            }
-            fs.writeFileSync(manifestPath, xml);
-
-            // 2. Patch MainActivity so lock-screen notifications wake/show properly
-            function walk(dir) {
-              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-                const full = path.join(dir, entry.name);
-                if (entry.isDirectory()) walk(full);
-                else if (entry.name === "MainActivity.java") {
-                  let java = fs.readFileSync(full, "utf8");
-                  if (!java.includes("setShowWhenLocked")) {
-                    java = java.replace(
-                      "import com.getcapacitor.BridgeActivity;",
-                      "import android.os.Build;\nimport android.os.Bundle;\nimport com.getcapacitor.BridgeActivity;"
-                    );
-                    java = java.replace(
-                      "public class MainActivity extends BridgeActivity {}",
-                      "public class MainActivity extends BridgeActivity {\n  @Override\n  public void onCreate(Bundle savedInstanceState) {\n    super.onCreate(savedInstanceState);\n    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {\n      setShowWhenLocked(true);\n      setTurnScreenOn(true);\n    }\n  }\n}"
-                    );
-                    fs.writeFileSync(full, java);
-                  }
-                }
-              }
-            }
-            walk("android/app/src/main/java");
-
-            // 3. Copy square CISTek logo as launcher & notification smallIcon
-            const resDir = "android/app/src/main/res";
-            const drawableDir = path.join(resDir, "drawable");
-            fs.mkdirSync(drawableDir, { recursive: true });
-            if (fs.existsSync("public/pwa-192x192.png")) {
-              fs.copyFileSync("public/pwa-192x192.png", path.join(drawableDir, "ic_stat_icon_config_sample.png"));
-            }
-            const iconSrc = fs.existsSync("public/pwa-512x512.png") ? "public/pwa-512x512.png" : "public/cistek-logo.png";
-            if (fs.existsSync(iconSrc)) {
-              for (const entry of fs.readdirSync(resDir, { withFileTypes: true })) {
-                if (entry.isDirectory() && entry.name.startsWith("mipmap-")) {
-                  const targetDir = path.join(resDir, entry.name);
-                  for (const name of ["ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png"]) {
-                    const dest = path.join(targetDir, name);
-                    if (fs.existsSync(dest)) fs.copyFileSync(iconSrc, dest);
-                  }
-                }
-              }
-            }
-          '
           npx cap sync android
+          node scripts/prepare-android.mjs
 
-      - name: Build Debug APK
-        working-directory: android
+      - name: Build Android APK (Signed Release if secret set, else Debug)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug
+          mkdir -p release-android
+          chmod +x android/gradlew
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+            env --chdir=android ./gradlew assembleRelease --no-daemon --stacktrace \
+              -Pandroid.injected.signing.store.file="$PWD/android/app/release.keystore" \
+              -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            cp android/app/build/outputs/apk/release/app-release.apk release-android/CISTek-ERP-Android.apk
+          else
+            env --chdir=android ./gradlew assembleDebug --no-daemon --stacktrace
+            cp android/app/build/outputs/apk/debug/app-debug.apk release-android/CISTek-ERP-Android.apk
+          fi
+          ls -lh release-android/
 
       - name: Upload Android APK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: CISTek-ERP-Android-APK
-          path: android/app/build/outputs/apk/debug/*.apk
+          path: release-android/CISTek-ERP-Android.apk
           if-no-files-found: error
